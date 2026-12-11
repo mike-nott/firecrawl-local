@@ -7,6 +7,8 @@ secrets/
 tls/
 config/*.env
 config/models.json
+config/pins.local.env
+config/update-status.json
 !config/*.example
 # private working files (your benchmark lists, notes, results)
 local/

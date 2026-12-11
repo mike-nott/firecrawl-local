@@ -80,7 +80,7 @@ API key, builds and starts everything, and runs the smoke test. Then connect you
 | [docs/security.md](docs/security.md) | Networks, firewall, keys and certificates |
 | [docs/tailscale.md](docs/tailscale.md) | Remote access over Tailscale |
 | [docs/benchmark.md](docs/benchmark.md) | Measuring changes against your own list of pages |
-| [docs/operations.md](docs/operations.md) | Automatic reboots, host stats (Glances), restricted access for a monitoring agent, backups and restoring |
+| [docs/operations.md](docs/operations.md) | Automatic updates with rollback, automatic reboots, host stats (Glances), restricted access for a monitoring agent, backups and restoring |
 | [docs/design.md](docs/design.md) | Why it is built this way, and the numbers behind it |
 
 ## Day to day
@@ -92,7 +92,8 @@ sudo fcl key add laptop         # a key per client; fcl key list / fcl key revok
 sudo fcl google-signin          # sign a spare Google account in for search
 sudo fcl logs frontdoor         # follow a service's log
 sudo fcl models                 # reload config/models.json after editing it
-git pull && sudo ./install.sh  # update
+sudo fcl update --check         # what's new (updates apply themselves weekly, with rollback)
+git pull && sudo ./install.sh  # update this project's own code
 ```
 
 ## Status
@@ -106,7 +107,8 @@ In daily use on a home server since December 2026, by AI agents and data pipelin
 - the AI features with your own models;
 - MCP for Claude Code, Claude Desktop and Codex;
 - Tailscale access;
-- monitoring hooks and backups.
+- monitoring hooks and backups;
+- weekly automatic updates with rollback.
 
 Each change is checked with the smoke test and a fixed benchmark ([docs/benchmark.md](docs/benchmark.md)).
 

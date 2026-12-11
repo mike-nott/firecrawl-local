@@ -13,7 +13,6 @@ set -euo pipefail
 SRC=$(cd "$(dirname "$0")" && pwd)
 DEST=/opt/firecrawl
 FIRECRAWL_REPO=https://github.com/firecrawl/firecrawl.git
-FIRECRAWL_TAG=v2.11.0
 HARDEN=1 TAILSCALE=0 SMOKE=1
 for a in "$@"; do
   case "$a" in
@@ -126,7 +125,14 @@ docker compose version
 step "files in $DEST"
 install -d -m 0750 "$DEST"
 install -d -m 0755 "$DEST/config"  # mounted read-only into the front door (models.json); holds no secrets
-(cd "$SRC" && tar cf - compose.yaml bin frontdoor stealth-browser gateway host config/*.example) | (cd "$DEST" && tar xf - --no-same-owner)
+(cd "$SRC" && tar cf - pins.env compose.yaml bin frontdoor stealth-browser gateway host config/*.example) | (cd "$DEST" && tar xf - --no-same-owner)
+[ -f "$DEST/config/pins.local.env" ] || install -m 0644 /dev/null "$DEST/config/pins.local.env"
+# versions: the repo's pins, then any newer ones this server's updater has tested
+set -a; . "$DEST/pins.env"; . "$DEST/config/pins.local.env"; set +a
+FIRECRAWL_TAG=$PIN_FIRECRAWL_TAG
+if [ -s "$DEST/config/pins.local.env" ]; then
+  echo "  this server runs newer tested versions than the repo for: $(grep -o '^PIN_[A-Z_]*' "$DEST/config/pins.local.env" | tr '\n' ' ')"
+fi
 chmod 755 "$DEST"/bin/*
 # the helper was called fc before (a name bash keeps for a builtin): remove the old copy and link
 rm -f "$DEST/bin/fc" "$DEST/bin/google-signin.sh"
@@ -233,6 +239,19 @@ else
     sed -i 's/ fcl-ops$//' /etc/ssh/sshd_config.d/10-hardening.conf && sshd -t && systemctl reload ssh
   fi
   echo "  off (FC_OPS_KEY not set)"
+fi
+
+# ------------------------------------------------------------------ automatic updates
+step "automatic updates (docs/operations.md)"
+install -m 0644 "$SRC/host/fcl-update.service" /etc/systemd/system/fcl-update.service
+install -m 0644 "$SRC/host/fcl-update.timer" /etc/systemd/system/fcl-update.timer
+systemctl daemon-reload
+if [ "${FC_AUTO_UPDATE:-weekly}" = off ]; then
+  systemctl disable --now fcl-update.timer >/dev/null 2>&1 || true
+  echo "  off (FC_AUTO_UPDATE=off); run by hand with: sudo fcl update"
+else
+  systemctl enable --now fcl-update.timer >/dev/null 2>&1
+  echo "  weekly, Sundays 05:00: test, apply, test again, roll back on failure (sudo fcl update --check to preview)"
 fi
 
 # ------------------------------------------------------------------ host stats for a dashboard (optional)

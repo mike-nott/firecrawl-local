@@ -1,5 +1,6 @@
 # Front door for the self-hosted Firecrawl (standard library only).
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+ARG BASE_IMAGE=python:3.12-slim-bookworm
+FROM ${BASE_IMAGE}
 ENV PYTHONUNBUFFERED=1
 RUN useradd --create-home --uid 10002 app && mkdir -p /data && chown app:app /data
 COPY --chown=app:app frontdoor.py llm.py /app/

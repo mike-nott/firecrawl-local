@@ -1489,6 +1489,17 @@ def pct(vals, q):
     return round(vals[max(0, min(len(vals) - 1, int(-(-q * len(vals) // 100)) - 1))], 2)
 
 
+def update_info():
+    """The weekly updater's last result (bin/fcl-update writes config/update-status.json), or None."""
+    try:
+        with open(os.path.join(os.path.dirname(llm.MODELS_FILE), "update-status.json"), encoding="utf-8") as f:
+            u = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return {k: u.get(k) for k in ("result", "started", "finished", "seconds", "changes", "notes", "verify_failed",
+                                  "rollback_smoke", "next_run")}
+
+
 def now_block():
     """Totals across every agent and endpoint: today (UTC, like by_day_agent) and the last hour."""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -1540,7 +1551,8 @@ def stats(days=30):
     tot = {"requests": sum(a["requests"] for a in out), "ok": sum(a["ok"] for a in out),
            "cache_hits": sum(a["cache_hits"] for a in out), "credits_saved": round(sum(a["credits_saved"] for a in out), 1)}
     return {"days": days, "totals": tot, "now": now_block(), "by_day_agent": out, "google_session": google_session_info(), "paid": paid_info(),
-            "llm": {"models": BRIDGE.info(), "auto": BRIDGE.auto, "usage": llm_usage(days)}}
+            "llm": {"models": BRIDGE.info(), "auto": BRIDGE.auto, "usage": llm_usage(days)},
+            "updates": update_info()}
 
 
 def llm_usage(days=30):
@@ -1582,6 +1594,13 @@ def status_html():
         f"<td>{a['cache_hits']}</td><td>{a['median_secs']}</td><td>{a['credits_saved']}</td>"
         f"<td>{html.escape(', '.join(f'{k} {v}' for k, v in sorted(a['reasons'].items(), key=lambda x: -x[1])))}</td></tr>"
         for a in s["by_day_agent"])
+    u = s.get("updates")
+    upd_html = ("<p>Updates: none run yet (sudo fcl update --check to preview).</p>" if not u else
+                f"<p>Updates: last run {html.escape(str(u.get('finished') or u.get('started')))}, "
+                f"<b>{html.escape(str(u.get('result')))}</b>"
+                + (": " + html.escape(", ".join(f"{c['what']} {c['old']} → {c['new']}" for c in u.get("changes") or []))
+                   if u.get("changes") else "")
+                + (f". Next: {html.escape(str(u.get('next_run')))}" if u.get("next_run") else "") + ".</p>")
     llm_s = s["llm"]
     mrows = "".join(
         f"<tr><td>{html.escape(x['name'])}{' (auto)' if x['auto'] else ''}</td><td>{html.escape(x['kind'])}</td>"
@@ -1602,6 +1621,7 @@ def status_html():
 td,th{{border:1px solid #ccc;padding:4px 8px;text-align:left}}th{{background:#f3f3f3}}</style></head><body>
 <h1>Firecrawl self-host status</h1>
 {gline}
+{upd_html}
 <p>Paid search engines (list prices; free allowances not subtracted):</p><ul>{paid}</ul>
 {models_html}
 <p>Last {s['days']} days: {t['requests']} requests, {t['ok']} ok, {t['cache_hits']} cache hits,

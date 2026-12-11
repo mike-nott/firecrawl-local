@@ -1,0 +1,477 @@
+#!/usr/bin/python3 -I
+"""fcl-update: keep a firecrawl-local server current, safely. Run as root; `sudo fcl update`, or weekly by the
+fcl-update.timer systemd unit.
+
+  fcl update                 find what's new, test the stack, apply, test again, roll back if anything broke
+  fcl update --check         only list what's new (changes nothing)
+  fcl update --show-pins     print this server's pins (to fold tested versions back into the repo's pins.env)
+  fcl update --force-browser-refresh   also rebuild the stealth browser for the newest Camoufox browser build
+  fcl update --simulate-failure        test the rollback: apply, then treat the check as failed
+
+What it follows (nothing newer than these rules is ever applied):
+  Firecrawl      official GitHub releases only, at least 7 days old, never one that changes the queue database
+  MCP server     the newest vX.Y.Z image tag, at least 7 days old
+  camoufox       the newest PyPI release at least 7 days old, with the newest playwright it allows
+  redis, rabbitmq, nginx, python   the current digest of the same tag (patch rebuilds)
+  Camoufox's browser build   refreshed by rebuilding the stealth browser every 28 days
+Rollback works because the previous images stay on disk and the previous pins are kept.
+"""
+import argparse, fcntl, json, os, re, shutil, subprocess, sys, time, urllib.request
+from datetime import datetime, timedelta, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+PINS = os.path.join(ROOT, "pins.env")
+LOCAL = os.path.join(ROOT, "config", "pins.local.env")
+STATUS = os.path.join(ROOT, "config", "update-status.json")
+STATE = "/var/lib/fcl-update"
+FCL = os.path.join(ROOT, "bin", "fcl")
+MIN_AGE = timedelta(days=7)
+BROWSER_REFRESH = timedelta(days=28)
+UA = {"User-Agent": "firecrawl-local-updater"}
+NOW = datetime.now(timezone.utc)
+
+
+def log(msg):
+    print(f"fcl-update: {msg}", flush=True)
+
+
+# ------------------------------------------------------------------ pins
+def read_env(path):
+    out = {}
+    try:
+        for line in open(path):
+            k, sep, v = line.strip().partition("=")
+            if sep and not k.startswith("#"):
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def current_pins():
+    return {**read_env(PINS), **read_env(LOCAL)}
+
+
+def write_local(merged):
+    """Keep in pins.local.env only what differs from the repo's pins.env."""
+    repo = read_env(PINS)
+    lines = ["# Written by fcl-update: versions tested on this server that are newer than the repo's pins.env.",
+             f"# {NOW.strftime('%Y-%m-%d %H:%M UTC')}"]
+    lines += [f"{k}={v}" for k, v in sorted(merged.items()) if repo.get(k) != v]
+    tmp = LOCAL + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, LOCAL)
+
+
+# ------------------------------------------------------------------ helpers
+def run(cmd, check=True, timeout=None):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"{' '.join(cmd[:4])}… failed: {(r.stderr or r.stdout)[-400:]}")
+    return r
+
+
+def http_json(url, headers=None):
+    req = urllib.request.Request(url, headers={**UA, **(headers or {})})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def vtuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v))
+
+
+def parse_time(s):
+    s = re.sub(r"\.\d+", "", s or "").replace("Z", "+00:00")
+    return datetime.fromisoformat(s) if s else None
+
+
+def ghcr_tags(repo):
+    tok = http_json(f"https://ghcr.io/token?scope=repository:{repo}:pull")["token"]
+    tags, last = [], None
+    while True:
+        url = f"https://ghcr.io/v2/{repo}/tags/list?n=1000" + (f"&last={last}" if last else "")
+        page = http_json(url, {"Authorization": f"Bearer {tok}"}).get("tags") or []
+        tags += page
+        if len(page) < 1000:
+            return tags
+        last = page[-1]
+
+
+def inspect(ref):
+    """-> (index digest, created datetime or None) of an image reference, without pulling it."""
+    txt = run(["docker", "buildx", "imagetools", "inspect", ref]).stdout
+    m = re.search(r"^Digest:\s+(sha256:[0-9a-f]+)", txt, re.M)
+    created = None
+    raw = run(["docker", "buildx", "imagetools", "inspect", ref, "--format", "{{json .Image}}"], check=False).stdout
+    try:
+        img = json.loads(raw)
+        if isinstance(img, dict) and "created" not in img:  # an index: one config per platform
+            img = img.get("linux/amd64") or next(iter(img.values()), {})
+        created = parse_time(img.get("created"))
+    except (ValueError, StopIteration, AttributeError):
+        pass
+    return (m.group(1) if m else None), created
+
+
+ACCEPT = ", ".join(["application/vnd.oci.image.index.v1+json",
+                    "application/vnd.docker.distribution.manifest.list.v2+json",
+                    "application/vnd.oci.image.manifest.v1+json",
+                    "application/vnd.docker.distribution.manifest.v2+json"])
+
+
+def registry_digest(name):
+    """The current digest of image:tag from a HEAD request, which Docker Hub does not count against its pull limit."""
+    image, _, tag = name.rpartition(":")
+    if image.startswith("ghcr.io/"):
+        host, repo = "ghcr.io", image[len("ghcr.io/"):]
+        tok = http_json(f"https://ghcr.io/token?scope=repository:{repo}:pull")["token"]
+    else:
+        host, repo = "registry-1.docker.io", image if "/" in image else f"library/{image}"
+        tok = http_json("https://auth.docker.io/token?service=registry.docker.io"
+                        f"&scope=repository:{repo}:pull")["token"]
+    req = urllib.request.Request(f"https://{host}/v2/{repo}/manifests/{tag}", method="HEAD",
+                                 headers={**UA, "Authorization": f"Bearer {tok}", "Accept": ACCEPT})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.headers.get("Docker-Content-Digest")
+
+
+def split_ref(ref):
+    name, _, digest = ref.partition("@")
+    return name, digest
+
+
+# ------------------------------------------------------------------ what's new
+def candidates(p, force_browser):
+    """-> (new pins, list of changes, services to rebuild, services to pull, notes)"""
+    new, changes, build, pull, notes = dict(p), [], set(), set(), []
+
+    def change(what, old, newv, why=""):
+        changes.append({"what": what, "old": old, "new": newv, **({"why": why} if why else {})})
+
+    # Firecrawl: official releases only
+    try:
+        rels = [r for r in http_json("https://api.github.com/repos/firecrawl/firecrawl/releases?per_page=20")
+                if not r.get("draft") and not r.get("prerelease") and re.match(r"^v\d+\.\d+(\.\d+)?$", r["tag_name"])]
+        rels.sort(key=lambda r: vtuple(r["tag_name"]))
+        latest = rels[-1] if rels else None
+        cur = p["PIN_FIRECRAWL_TAG"]
+        if latest and vtuple(latest["tag_name"]) > vtuple(cur):
+            pub = parse_time(latest["published_at"])
+            tag = latest["tag_name"]
+            if NOW - pub < MIN_AGE:
+                notes.append(f"Firecrawl {tag} is newer but only {(NOW - pub).days} days old; waiting for 7")
+            else:
+                cmp = http_json(f"https://api.github.com/repos/firecrawl/firecrawl/compare/{cur}...{tag}")
+                files = [f.get("filename", "") for f in cmp.get("files") or []]
+                if len(files) >= 300 or any(f.startswith("apps/nuq-postgres/") for f in files):
+                    notes.append(f"Firecrawl {tag} skipped: it changes the queue database (apps/nuq-postgres), which "
+                                 "can't be rolled back automatically" if len(files) < 300 else
+                                 f"Firecrawl {tag} skipped: too many changes to check the queue database; update by hand")
+                else:
+                    x, y, z = (vtuple(tag) + (0, 0, 0))[:3]
+                    builds = sorted((t for t in ghcr_tags("firecrawl/firecrawl")
+                                     if re.match(rf"^{x}\.{y}\.\d+$", t) and vtuple(t)[2] >= z), key=vtuple)
+                    pick = None
+                    for t in builds[:10]:  # the first image built from the release, within days of it
+                        dg, created = inspect(f"ghcr.io/firecrawl/firecrawl:{t}")
+                        if created and pub - timedelta(days=1) <= created <= pub + timedelta(days=3):
+                            pick = (t, dg)
+                            break
+                    if not pick:
+                        notes.append(f"Firecrawl {tag}: no API image found built from that release; skipped")
+                    else:
+                        new["PIN_FIRECRAWL_TAG"] = tag
+                        new["PIN_API_IMAGE"] = f"ghcr.io/firecrawl/firecrawl:{pick[0]}@{pick[1]}"
+                        change("firecrawl", cur, tag, f"release of {pub.date()}; API image {pick[0]}")
+                        build |= {"playwright-service", "nuq-postgres"}
+                        pull.add("api")
+    except Exception as e:  # noqa: BLE001
+        notes.append(f"Firecrawl check failed: {e}")
+
+    # the MCP server
+    try:
+        vt = sorted((t for t in ghcr_tags("firecrawl/firecrawl-mcp-server") if re.match(r"^v\d+\.\d+\.\d+$", t)),
+                    key=vtuple)
+        cur = p["PIN_MCP_VERSION"]
+        for t in reversed(vt):
+            if vtuple(t) <= vtuple(cur):
+                break
+            dg, created = inspect(f"ghcr.io/firecrawl/firecrawl-mcp-server:{t}")
+            if created and NOW - created >= MIN_AGE and dg:
+                new["PIN_MCP_VERSION"] = t
+                new["PIN_MCP_IMAGE"] = f"ghcr.io/firecrawl/firecrawl-mcp-server@{dg}"
+                change("firecrawl-mcp", cur, t)
+                pull.add("firecrawl-mcp")
+                break
+    except Exception as e:  # noqa: BLE001
+        notes.append(f"MCP server check failed: {e}")
+
+    # same-tag digests (patch rebuilds of the same version)
+    for key, svcs in (("PIN_REDIS_IMAGE", {"redis"}), ("PIN_RABBITMQ_IMAGE", {"rabbitmq"}),
+                      ("PIN_NGINX_IMAGE", {"gateway"}), ("PIN_PYTHON_IMAGE", {"frontdoor", "stealth-browser"})):
+        try:
+            name, old = split_ref(p[key])
+            dg = registry_digest(name)
+            if dg and dg != old:
+                new[key] = f"{name}@{dg}"
+                change(name, old[:19], dg[:19], "same tag, rebuilt upstream")
+                if key == "PIN_PYTHON_IMAGE":
+                    build |= svcs
+                else:
+                    pull |= svcs
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"{key} check failed: {e}")
+
+    # camoufox and playwright
+    try:
+        cj = http_json("https://pypi.org/pypi/camoufox/json")
+        cam = p["PIN_CAMOUFOX_VERSION"]
+        ok = [v for v, files in cj["releases"].items() if files and re.match(r"^\d+\.\d+\.\d+$", v)
+              and NOW - parse_time(files[0]["upload_time_iso_8601"]) >= MIN_AGE]
+        best = max(ok, key=vtuple) if ok else cam
+        if vtuple(best) > vtuple(cam):
+            new["PIN_CAMOUFOX_VERSION"] = best
+            change("camoufox", cam, best)
+            build.add("stealth-browser")
+            cj = http_json(f"https://pypi.org/pypi/camoufox/{best}/json")
+        bound = next((re.search(r"<\s*([\d.]+)", r).group(1) for r in cj["info"].get("requires_dist") or []
+                      if r.lower().startswith("playwright") and "<" in r), None)
+        pj = http_json("https://pypi.org/pypi/playwright/json")
+        pw = p["PIN_PLAYWRIGHT_VERSION"]
+        okp = [v for v, files in pj["releases"].items() if files and re.match(r"^\d+\.\d+\.\d+$", v)
+               and NOW - parse_time(files[0]["upload_time_iso_8601"]) >= MIN_AGE
+               and (not bound or vtuple(v) < vtuple(bound))]
+        bestp = max(okp, key=vtuple) if okp else pw
+        if vtuple(bestp) > vtuple(pw):
+            new["PIN_PLAYWRIGHT_VERSION"] = bestp
+            change("playwright", pw, bestp, f"camoufox allows < {bound}" if bound else "")
+            build.add("stealth-browser")
+    except Exception as e:  # noqa: BLE001
+        notes.append(f"camoufox/playwright check failed: {e}")
+
+    # Camoufox's browser build: refreshed by rebuilding the image
+    stamp_file = os.path.join(STATE, "browser-built")
+    try:
+        last = datetime.fromtimestamp(os.path.getmtime(stamp_file), timezone.utc)
+    except OSError:
+        last = None
+    if force_browser or (last and NOW - last >= BROWSER_REFRESH):
+        if "stealth-browser" not in build:
+            change("camoufox browser build", f"built {last.date() if last else 'unknown'}", "newest compatible",
+                   "rebuild every 28 days" if not force_browser else "forced")
+        build.add("stealth-browser")
+        new["_NO_CACHE"] = "stealth-browser"
+    elif last is None and not os.path.exists(stamp_file):
+        notes.append("first run: the browser refresh clock starts now")
+
+    return new, changes, build, pull, notes
+
+
+# ------------------------------------------------------------------ apply, test, roll back
+def smoke():
+    r = subprocess.run([FCL, "smoke"], capture_output=True, text=True, timeout=1800)
+    fails = [l[8:].strip() for l in r.stdout.splitlines() if l.startswith("  FAIL  ")]
+    passes = sum(1 for l in r.stdout.splitlines() if l.startswith("  PASS  "))
+    return r.returncode == 0, passes, fails
+
+
+def smoke_twice(label):
+    ok, passes, fails = smoke()
+    if not ok:
+        log(f"{label} smoke: {len(fails)} failed ({'; '.join(fails)[:300]}); running it once more")
+        ok, passes, fails = smoke()
+    log(f"{label} smoke: {'passed' if ok else 'FAILED'} ({passes} passed, {len(fails)} failed)")
+    return ok, passes, fails
+
+
+def wait_healthy(limit=300):
+    end = time.time() + limit
+    while time.time() < end:
+        out = run([FCL, "compose", "ps", "--format", "{{.Service}}|{{.Health}}|{{.State}}"], check=False).stdout
+        rows = [l.split("|") for l in out.splitlines() if l.count("|") == 2]
+        bad = [r for r in rows if r[2] != "running" or r[1] in ("starting", "unhealthy")]
+        if rows and not bad:
+            return True
+        time.sleep(5)
+    return False
+
+
+def browser_majors(tag):
+    script = ("cat /opt/cache/camoufox-version.txt; "
+              "$(ls -d /opt/cache/ms-playwright/chromium-*/chrome-linux*/chrome | head -1) --version")
+    out = run(["docker", "run", "--rm", "--entrypoint", "sh", f"local/stealth-browser:{tag}", "-c", script],
+              check=False).stdout
+    ff = re.search(r"Current browser\s+v(\d+)", out)
+    ch = re.search(r"Chromium\s+(\d+)", out)
+    return (ff.group(1) if ff else None), (ch.group(1) if ch else None)
+
+
+def backup_db(dest):
+    code = ("import sqlite3; s=sqlite3.connect('/data/frontdoor.db'); d=sqlite3.connect('/tmp/fd-update.db'); "
+            "s.backup(d); d.close()")
+    run([FCL, "compose", "exec", "-T", "frontdoor", "python", "-c", code], check=False)
+    run([FCL, "compose", "cp", "frontdoor:/tmp/fd-update.db", dest], check=False)
+    run([FCL, "compose", "exec", "-T", "frontdoor", "rm", "-f", "/tmp/fd-update.db"], check=False)
+
+
+def checkout_src(tag):
+    src = os.path.join(ROOT, "src")
+    if tag in run(["git", "-C", src, "tag", "--points-at", "HEAD"], check=False).stdout.split():
+        return
+    run(["git", "-C", src, "fetch", "-q", "--depth", "1", "origin", "tag", tag])
+    run(["git", "-C", src, "checkout", "-q", tag])
+
+
+def deploy(pins, build, pull, no_cache):
+    checkout_src(pins["PIN_FIRECRAWL_TAG"])  # no-op when the source is already at that tag
+    write_local(pins)
+    if pull:
+        run([FCL, "compose", "pull", "-q", *sorted(pull)], timeout=1800)
+    for svc in sorted(build):
+        # no --pull: base images are pinned by digest, and Docker Hub rate-limits anonymous pulls
+        args = [FCL, "compose", "build", "-q"] + (["--no-cache"] if svc in no_cache else []) + [svc]
+        run(args, timeout=3600)
+    run([FCL, "up", "--remove-orphans"], timeout=900)
+    return wait_healthy()
+
+
+def prune(keep_pins):
+    keep = set()
+    for p in keep_pins:
+        keep |= {f"local/stealth-browser:{p['PIN_STEALTH_TAG']}", f"local/frontdoor:{p['PIN_FRONTDOOR_TAG']}",
+                 f"local/playwright-service:{p['PIN_PLAYWRIGHT_SERVICE_TAG']}", f"local/nuq-postgres:{p['PIN_NUQ_TAG']}"}
+    images = run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}", "--filter", "reference=local/*"],
+                 check=False).stdout.split()
+    for img in images:
+        if img not in keep and not img.endswith(":<none>"):
+            run(["docker", "image", "rm", img], check=False)
+    run(["docker", "image", "prune", "-f"], check=False)
+
+
+def next_run():
+    out = run(["systemctl", "show", "fcl-update.timer", "-p", "NextElapseUSecRealtime", "--value"], check=False)
+    return out.stdout.strip() or None
+
+
+def record(status):
+    status["next_run"] = next_run()
+    tmp = STATUS + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(status, f, indent=1)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATUS)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--show-pins", action="store_true")
+    ap.add_argument("--force-browser-refresh", action="store_true")
+    ap.add_argument("--simulate-failure", action="store_true")
+    a = ap.parse_args()
+    if os.geteuid() != 0:
+        sys.exit("fcl-update: run as root (sudo fcl update)")
+    p = current_pins()
+    if a.show_pins:
+        for k in sorted(p):
+            print(f"{k}={p[k]}")
+        return 0
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    t0 = time.time()
+    if a.check:  # read-only, so no lock: the smoke test runs it while an update holds the lock
+        new, changes, build, pull, notes = candidates(p, a.force_browser_refresh)
+        for n in notes:
+            log(n)
+        for c in changes:
+            log(f"would update {c['what']}: {c['old']} -> {c['new']}" + (f" ({c['why']})" if c.get("why") else ""))
+        if not changes:
+            log("nothing new")
+        return 0
+    lock = open(os.path.join(STATE, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("fcl-update: already running")
+    status = {"started": NOW.isoformat(timespec="seconds"), "result": "running", "changes": [], "notes": []}
+    new, changes, build, pull, notes = candidates(p, a.force_browser_refresh)
+    no_cache = {new.pop("_NO_CACHE")} if "_NO_CACHE" in new else set()
+    status.update(changes=changes, notes=notes)
+    for n in notes:
+        log(n)
+    if not os.path.exists(os.path.join(STATE, "browser-built")):
+        open(os.path.join(STATE, "browser-built"), "w").close()
+    if not changes:
+        log("nothing new")
+        record({**status, "result": "nothing_new", "finished": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "seconds": round(time.time() - t0)})
+        return 0
+    for c in changes:
+        log(f"update {c['what']}: {c['old']} -> {c['new']}")
+    record(status)
+
+    ok, passes, fails = smoke_twice("baseline")
+    if not ok:
+        record({**status, "result": "baseline_failing", "baseline_failed": fails,
+                "finished": datetime.now(timezone.utc).isoformat(timespec="seconds"), "seconds": round(time.time() - t0)})
+        log("the stack already fails the smoke test, so nothing was changed")
+        return 2
+
+    prev = dict(p)
+    if os.path.exists(LOCAL):
+        shutil.copy2(LOCAL, os.path.join(STATE, "pins.local.env.prev"))
+    backup_db(os.path.join(STATE, "frontdoor.db.prev"))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    if "stealth-browser" in build:
+        new["PIN_STEALTH_TAG"] = f"camoufox-{new['PIN_CAMOUFOX_VERSION']}-{stamp}"
+    if "frontdoor" in build:
+        new["PIN_FRONTDOOR_TAG"] = stamp
+    if "playwright-service" in build:
+        new["PIN_PLAYWRIGHT_SERVICE_TAG"] = f"{new['PIN_FIRECRAWL_TAG']}-{stamp}"
+        new["PIN_NUQ_TAG"] = f"{new['PIN_FIRECRAWL_TAG']}-{stamp}"
+    result, verify_fails = "updated", []
+    try:
+        healthy = deploy(new, build, pull, no_cache)
+        if "stealth-browser" in build:
+            open(os.path.join(STATE, "browser-built"), "w").close()
+            ff, ch = browser_majors(new["PIN_STEALTH_TAG"])
+            for key, val in (("PIN_FIREFOX_MAJOR", ff), ("PIN_CHROME_MAJOR", ch)):
+                if val and val != new.get(key):
+                    status["changes"].append({"what": key.lower()[4:], "old": new.get(key), "new": val})
+                    new[key] = val
+            write_local(new)
+            run([FCL, "up"], timeout=600)
+            healthy = wait_healthy()
+        if a.simulate_failure:
+            ok, verify_fails = False, ["simulated failure (--simulate-failure)"]
+        elif not healthy:
+            ok, verify_fails = False, ["services did not become healthy"]
+        else:
+            ok, passes, verify_fails = smoke_twice("after update")
+    except Exception as e:  # noqa: BLE001
+        ok, verify_fails = False, [f"{type(e).__name__}: {str(e)[:300]}"]
+    if ok:
+        prune([new, prev])
+    else:
+        log("rolling back")
+        result = "rolled_back"
+        try:
+            deploy(prev, set(), set(), set())
+            rok, rpasses, rfails = smoke_twice("after rollback")
+            status["rollback_smoke"] = "passed" if rok else f"FAILED: {'; '.join(rfails)[:300]}"
+            if rok:
+                prune([prev])  # the failed build is not needed again
+        except Exception as e:  # noqa: BLE001
+            result = "error"
+            status["rollback_smoke"] = f"rollback failed: {e}"
+    status.update(result=result, verify_failed=verify_fails, smoke_passed=passes,
+                  finished=datetime.now(timezone.utc).isoformat(timespec="seconds"), seconds=round(time.time() - t0))
+    record(status)
+    log(f"done: {result} in {round((time.time() - t0) / 60)} min")
+    return 0 if result == "updated" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

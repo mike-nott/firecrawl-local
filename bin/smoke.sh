@@ -5,7 +5,7 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 cd "$ROOT"
 set -a; . config/firecrawl.env; set +a
-export COMPOSE_ENV_FILES="$ROOT/config/firecrawl.env,$ROOT/.env"
+export COMPOSE_ENV_FILES="$ROOT/pins.env,$ROOT/config/pins.local.env,$ROOT/config/firecrawl.env,$ROOT/.env"
 
 HOST=${FC_HOSTNAME:-firecrawl}
 IP=$FC_LAN_IP
@@ -327,6 +327,9 @@ echo "== stats and host stats"
 R=$(api "$BASE/stats")
 echo "$R" | jq -e '.now | (.today | (.requests|type) == "number" and (.ok|type) == "number" and (.cache_hits|type) == "number" and (.median_secs|type) == "number" and (.p95_secs|type) == "number") and (.last_hour | (.requests|type) == "number" and (.median_secs|type) == "number" and (.p95_secs|type) == "number") and (.in_flight|type) == "number"' >/dev/null \
   && pass "/stats now block (today $(echo "$R" | jq -r '.now.today.requests') requests, median $(echo "$R" | jq -r '.now.today.median_secs')s)" || fail "/stats now block" "$(echo "$R" | jq -c .now)"
+echo "$R" | jq -e 'has("updates")' >/dev/null && pass "/stats has updates ($(echo "$R" | jq -r '.updates.result // "none run yet"'))" || fail "/stats has updates"
+# the updater itself (a local check: --check would query image registries on every smoke run)
+"$ROOT/bin/fcl-update" --help >/dev/null 2>&1 && [ "$("$ROOT/bin/fcl-update" --show-pins | grep -c '^PIN_')" -ge 10 ] && pass "fcl update ready ($(systemctl is-enabled fcl-update.timer 2>/dev/null || echo 'timer not installed'))" || fail "fcl update ready"
 if [ -n "${FC_GLANCES_FROM:-}" ]; then
   G="http://$FC_LAN_IP:61208/api/4"
   systemctl is-active --quiet glances && systemctl is-enabled --quiet glances && pass "Glances running and enabled at boot" || fail "Glances service" "$(systemctl is-active glances)"

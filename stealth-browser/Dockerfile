@@ -1,5 +1,9 @@
 # Camoufox (anti-detect Firefox) implementing Firecrawl's playwright-service contract.
-FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+# Versions come from pins.env through build args (compose.yaml).
+ARG BASE_IMAGE=python:3.12-slim-bookworm
+FROM ${BASE_IMAGE}
+ARG CAMOUFOX_VERSION=0.5.9
+ARG PLAYWRIGHT_VERSION=1.62.0
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
     XDG_CACHE_HOME=/opt/cache PLAYWRIGHT_BROWSERS_PATH=/opt/cache/ms-playwright
@@ -10,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends tini xvfb x11vn
 COPY requirements.txt /app/requirements.txt
 # Chromium (Playwright's build, the version pinned by its playwright release) is for Chrome-style identities only:
 # iPhone/Pixel emulation, Googlebot, Bingbot and free-form Chrome user agents (step 9).
-RUN pip install -r /app/requirements.txt \
+RUN pip install "camoufox[geoip]==${CAMOUFOX_VERSION}" "playwright==${PLAYWRIGHT_VERSION}" -r /app/requirements.txt \
     && playwright install-deps firefox chromium \
     && playwright install chromium \
     && rm -rf /var/lib/apt/lists/*

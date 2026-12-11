@@ -1,7 +1,7 @@
 # firecrawl-local: self-hosted Firecrawl v2.11 behind a gateway and front door, with a stealth browser.
-# Run it with bin/fcl (it passes config/firecrawl.env and .env to docker compose); never edit values here, set them in
-# config/firecrawl.env. Images are pinned by digest; playwright-service and nuq-postgres are built from src/ (Firecrawl,
-# tag v2.11.0, cloned by install.sh).
+# Run it with bin/fcl (it passes pins.env, config/pins.local.env, config/firecrawl.env and .env to docker compose);
+# never edit values here: settings go in config/firecrawl.env, versions in pins.env. Images are pinned by digest;
+# playwright-service and nuq-postgres are built from src/ (Firecrawl at PIN_FIRECRAWL_TAG, cloned by install.sh).
 name: firecrawl
 
 x-logging: &logging
@@ -12,7 +12,7 @@ x-logging: &logging
 
 services:
   api:
-    image: ghcr.io/firecrawl/firecrawl:2.11.1@sha256:4455a915d3d0585a139dbd534a0d990b2b8aaa2df951eddeb3e8690da2bb087d
+    image: ${PIN_API_IMAGE:?pins.env missing}
     command: node dist/src/harness.js --start-docker
     restart: unless-stopped
     environment:
@@ -59,7 +59,7 @@ services:
     logging: *logging
 
   playwright-service:
-    image: local/playwright-service:v2.11.0
+    image: local/playwright-service:${PIN_PLAYWRIGHT_SERVICE_TAG}
     build: src/apps/playwright-service-ts
     restart: unless-stopped
     environment:
@@ -75,8 +75,13 @@ services:
     logging: *logging
 
   stealth-browser:
-    image: local/stealth-browser:camoufox-0.5.9
-    build: ./stealth-browser
+    image: local/stealth-browser:${PIN_STEALTH_TAG}
+    build:
+      context: ./stealth-browser
+      args:
+        BASE_IMAGE: ${PIN_PYTHON_IMAGE}
+        CAMOUFOX_VERSION: ${PIN_CAMOUFOX_VERSION}
+        PLAYWRIGHT_VERSION: ${PIN_PLAYWRIGHT_VERSION}
     init: true
     restart: unless-stopped
     environment:
@@ -104,7 +109,7 @@ services:
   # By-hand Google sign-in for search (bin/fcl google-signin). Runs only on demand; VNC is published on the LAN
   # address only while it runs, with a one-time password.
   google-signin:
-    image: local/stealth-browser:camoufox-0.5.9
+    image: local/stealth-browser:${PIN_STEALTH_TAG}
     profiles: ["signin"]
     command: ["python", "/app/google_signin.py"]
     environment:
@@ -122,14 +127,14 @@ services:
     logging: *logging
 
   redis:
-    image: redis:8-alpine@sha256:2bde1a2433be5f310d1be735ac9024348caee9e03de84e20f17bc324d8c04177
+    image: ${PIN_REDIS_IMAGE}
     command: redis-server --bind 0.0.0.0 --protected-mode no
     restart: unless-stopped
     networks: [backend]
     logging: *logging
 
   rabbitmq:
-    image: rabbitmq:3.13-management@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69
+    image: ${PIN_RABBITMQ_IMAGE}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
@@ -141,7 +146,7 @@ services:
     logging: *logging
 
   nuq-postgres:
-    image: local/nuq-postgres:v2.11.0
+    image: local/nuq-postgres:${PIN_NUQ_TAG}
     build: src/apps/nuq-postgres
     restart: unless-stopped
     environment:
@@ -160,8 +165,11 @@ services:
     logging: *logging
 
   frontdoor:
-    image: local/frontdoor:1
-    build: ./frontdoor
+    image: local/frontdoor:${PIN_FRONTDOOR_TAG}
+    build:
+      context: ./frontdoor
+      args:
+        BASE_IMAGE: ${PIN_PYTHON_IMAGE}
     init: true
     restart: unless-stopped
     environment:
@@ -178,10 +186,9 @@ services:
       FC_SEARCH_ENGINES: ${FC_SEARCH_ENGINES:-google,bing}
       GOOGLE_GAP_S: "${GOOGLE_GAP_S:-15}"
       BING_GAP_S: "${BING_GAP_S:-2}"
-      # Browser versions the named identities claim; keep them equal to the stealth-browser's Camoufox Firefox and
-      # Playwright Chromium (the smoke test checks both).
-      FIREFOX_MAJOR: "158"
-      CHROME_MAJOR: "151"
+      # Browser versions the named identities claim (pins.env; fcl-update reads them from each new browser build)
+      FIREFOX_MAJOR: "${PIN_FIREFOX_MAJOR}"
+      CHROME_MAJOR: "${PIN_CHROME_MAJOR}"
     cpus: 1.0
     mem_limit: 1G
     volumes:
@@ -203,7 +210,7 @@ services:
     logging: *logging
 
   firecrawl-mcp:
-    image: ghcr.io/firecrawl/firecrawl-mcp-server@sha256:32974bf1672dbfec1f71fcb8d45bf0e62e8568fdfc96e20ab38a6a52c16d9a42
+    image: ${PIN_MCP_IMAGE}
     restart: unless-stopped
     environment:
       HTTP_STREAMABLE_SERVER: "true"
@@ -229,7 +236,7 @@ services:
     logging: *logging
 
   gateway:
-    image: nginx:stable-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    image: ${PIN_NGINX_IMAGE}
     restart: unless-stopped
     ulimits:
       nofile: { soft: 65535, hard: 65535 }

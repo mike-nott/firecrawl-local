@@ -8,6 +8,7 @@
 #   fcl google-signin                          sign a Google account in for search (VNC, one-time password)
 #   fcl firewall                               re-apply the egress firewall
 #   fcl models                                 reload config/models.json (firewall exception and front door)
+#   fcl update [--check]                       apply tested updates now, rolling back on failure (weekly by timer)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -17,7 +18,9 @@ MAP="$ROOT/secrets/api_keys.map"
 [ "$(id -u)" = 0 ] || { echo "fcl: run as root (sudo fcl ...)" >&2; exit 1; }
 [ -r "$CONF" ] || { echo "fcl: $CONF not found; run install.sh first" >&2; exit 1; }
 set -a; . "$CONF"; set +a
-export COMPOSE_ENV_FILES="$CONF,$ROOT/.env"
+[ -f "$ROOT/config/pins.local.env" ] || install -m 0644 /dev/null "$ROOT/config/pins.local.env"
+# versions (repo pins, then this server's tested updates), then settings, then secrets
+export COMPOSE_ENV_FILES="$ROOT/pins.env,$ROOT/config/pins.local.env,$ROOT/config/firecrawl.env,$ROOT/.env"
 cd "$ROOT"
 dc() { docker compose "$@"; }
 
@@ -99,5 +102,6 @@ case "$cmd" in
   models)
     "$ROOT/bin/egress-firewall.sh" | grep -E "model|applied" || true
     dc restart frontdoor >/dev/null && echo "front door restarted; model state in a few seconds: /v2/models or /status" ;;
-  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; [ "$cmd" = help ] || exit 2 ;;
+  update) exec "$ROOT/bin/fcl-update" "$@" ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; [ "$cmd" = help ] || exit 2 ;;
 esac

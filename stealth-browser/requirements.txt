@@ -1,4 +1,3 @@
-camoufox[geoip]==0.5.9
-playwright==1.62.0
+# camoufox and playwright are pinned in pins.env (build args)
 aiohttp==3.14.5
 tldextract==5.4.0

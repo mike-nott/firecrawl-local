@@ -21,6 +21,47 @@ After a reboot:
 - the egress firewall is re-applied when Docker starts;
 - Tailscale reconnects.
 
+## Automatic updates
+
+Every version the stack runs is pinned in one file, `pins.env`: images by digest, plus the Firecrawl tag and the
+browser's Python packages. Once a week (Sundays 05:00, `FC_AUTO_UPDATE=weekly`), `fcl update` keeps the server
+current, carefully.
+
+**What it follows** (nothing newer than these rules is ever applied):
+
+| Component | Rule |
+|---|---|
+| Firecrawl (API image, queue database, stock browser) | Official GitHub releases only, at least 7 days old. Firecrawl's continuous builds are never used. A release that changes the queue database is skipped, because that can't be rolled back. |
+| Firecrawl's MCP server | The newest `vX.Y.Z` image, at least 7 days old |
+| camoufox, playwright | The newest camoufox release at least 7 days old, with the newest playwright it allows |
+| Redis, RabbitMQ, nginx, Python base | The current build of the same tag (patch and security rebuilds) |
+| Camoufox's browser build | Refreshed by rebuilding the stealth browser every 28 days |
+
+**How it applies them:**
+1. **A baseline:** it runs the full smoke test first. If the stack already fails, it changes nothing and reports
+   `baseline_failing`.
+2. **Back up:** it keeps the current pins and backs up the usage database.
+3. **Apply:** it writes the new pins to `config/pins.local.env`, pulls and builds, and restarts what changed. When the
+   browser is rebuilt, it reads the new Firefox and Chromium versions, so the identities stay truthful.
+4. **Test:** it runs the smoke test again, retrying once to rule out a fluke. If anything fails, it **rolls back**:
+   the previous pins come back, and the previous images, which are still on disk, restart. Then it tests again.
+5. **Record:** the result goes in `/stats` (`updates`) and on `/status`: `nothing_new`, `updated`, `rolled_back`,
+   `baseline_failing` or `error`, with each change, old to new.
+
+**By hand:**
+
+```sh
+sudo fcl update --check     # list what's new; changes nothing
+sudo fcl update             # do it now
+sudo fcl update --show-pins # this server's tested versions, to copy into the repo's pins.env
+```
+
+**Folding updates back into the repo:** `config/pins.local.env` on the server holds the versions it has tested
+that are newer than the repo's `pins.env`. Copy them into `pins.env` and commit, so new installs start there. The
+installer reminds you while they differ.
+
+Set `FC_AUTO_UPDATE=off` and re-run `install.sh` to stop the weekly run.
+
 ## Host stats for a dashboard (Glances)
 
 Set `FC_GLANCES_FROM` to the addresses or ranges that may read it, for example your LAN and tailnet:

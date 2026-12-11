@@ -17,7 +17,7 @@ CMDLINE="$*"
 read -r -a W <<< "$CMDLINE"  # split on whitespace only: no globbing, no expansion, no evaluation
 [ "${#W[@]}" -ge 1 ] || refuse
 set -a; . "$ROOT/config/firecrawl.env"; set +a
-export COMPOSE_ENV_FILES="$ROOT/config/firecrawl.env,$ROOT/.env"
+export COMPOSE_ENV_FILES="$ROOT/pins.env,$ROOT/config/pins.local.env,$ROOT/config/firecrawl.env,$ROOT/.env"
 cd "$ROOT"
 install -d -m 0700 "$STATE"
 

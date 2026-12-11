@@ -1,0 +1,10 @@
+[Unit]
+Description=firecrawl-local: apply tested updates, roll back on failure (bin/fcl-update)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/firecrawl/bin/fcl-update
+TimeoutStartSec=2h
+Nice=5
