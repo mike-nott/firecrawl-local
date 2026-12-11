@@ -12,16 +12,19 @@ LAN, or from anywhere over [Tailscale](https://tailscale.com), never from the pu
 AI clients (Claude Code, Claude Desktop, Codex, Cursor...)
   └─ clients/firecrawl-local-mcp  (stdio MCP → HTTPS, key from the Keychain or a key file)
         │ HTTPS 443 + API key: on the LAN (local CA), or over Tailscale (public certificate)
+        │ (status pages need no key: /healthz, /status, /stats, /v2/models)
 Server (Ubuntu 24.04, Docker)
-  gateway (nginx: TLS, API keys)  ── llm network ──  frontdoor (retries, failureReason, cache, search, stats, /mcp)
+  gateway (nginx: TLS, API keys)  ── llm network ──  frontdoor (retries, failureReason, cache, search, AI, stats, /mcp)
                                                         ├─ your language models (optional; the front door alone
                                                         │   may reach them: extraction, summaries, classify)
-                                                        ├─ firecrawl-mcp (official MCP server, 5 local tools)
+                                                        ├─ firecrawl-mcp (official MCP server: 5 local tools,
+                                                        │   plus extract, classify and models from the front door)
                                                         └─ api (Firecrawl v2.11) ── backend network ──
                                                              stealth-browser (Camoufox; Chromium for phone and
                                                              crawler identities) → fallback playwright-service
                                                              redis · rabbitmq · nuq-postgres
   Egress firewall: containers reach the public internet only, never your LAN or tailnet.
+  Optional: Glances host stats on :61208 for a dashboard; restricted fcl-ops access for a monitoring agent.
 ```
 
 ## What you get
@@ -40,8 +43,15 @@ Server (Ubuntu 24.04, Docker)
   hands over to the next.
 - **For agents:** an MCP endpoint on the server, per-agent usage on `/status`, and instructions that tell the agent
   how to use this server.
-- **Locked down:** an API key on every request, two Docker networks, and an egress firewall, so a page the browser
-  opens can't reach your LAN.
+- **For dashboards and monitoring:**
+  - `/status` (a page) and `/stats` (JSON, with a `now` block of today's and the last hour's totals), open to your own
+    network without a key;
+  - optional Glances host stats;
+  - a restricted command set for a monitoring and backup agent (`fcl-ops`).
+- **Safe on your network:**
+  - API keys on everything that does work (scrape, search, crawl, AI, MCP);
+  - two Docker networks;
+  - an egress firewall, so a page the browser opens can't reach your LAN or tailnet.
 
 ## Quick start
 
@@ -70,20 +80,41 @@ API key, builds and starts everything, and runs the smoke test. Then connect you
 | [docs/security.md](docs/security.md) | Networks, firewall, keys and certificates |
 | [docs/tailscale.md](docs/tailscale.md) | Remote access over Tailscale |
 | [docs/benchmark.md](docs/benchmark.md) | Measuring changes against your own list of pages |
-| [docs/operations.md](docs/operations.md) | Automatic reboots, restricted access for a monitoring agent, encrypted backups and restoring |
+| [docs/operations.md](docs/operations.md) | Automatic reboots, host stats (Glances), restricted access for a monitoring agent, backups and restoring |
 | [docs/design.md](docs/design.md) | Why it is built this way, and the numbers behind it |
 
 ## Day to day
 
 ```sh
 sudo fcl status                 # health and addresses
-sudo fcl smoke                  # about 80 checks, a few minutes
+sudo fcl smoke                  # about 110 checks, about 5 minutes
 sudo fcl key add laptop         # a key per client; fcl key list / fcl key revoke laptop
 sudo fcl google-signin          # sign a spare Google account in for search
 sudo fcl logs frontdoor         # follow a service's log
 sudo fcl models                 # reload config/models.json after editing it
 git pull && sudo ./install.sh  # update
 ```
+
+## Status
+
+In daily use on a home server since December 2026, by AI agents and data pipelines.
+
+**Works:**
+- scrape, map and crawl;
+- search (Google, Bing, and the Parallel, Exa and Tavily paid engines);
+- identities;
+- the AI features with your own models;
+- MCP for Claude Code, Claude Desktop and Codex;
+- Tailscale access;
+- monitoring hooks and backups.
+
+Each change is checked with the smoke test and a fixed benchmark ([docs/benchmark.md](docs/benchmark.md)).
+
+**Not yet:**
+- proxies: every request goes out from your own IP address, so sites that pick content by country show your
+  country's version;
+- image and news search;
+- AI formats inside crawls and batch scrapes (use a single scrape or `/v2/extract`).
 
 ## Licence
 
