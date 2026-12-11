@@ -21,6 +21,19 @@ After a reboot:
 - the egress firewall is re-applied when Docker starts;
 - Tailscale reconnects.
 
+## Host stats for a dashboard (Glances)
+
+Set `FC_GLANCES_FROM` to the address of your dashboard (comma-separated for several) and re-run `install.sh`. It
+then runs [Glances](https://github.com/nicolargo/glances) 4.5 (API v4) on `FC_LAN_IP:61208`, in REST mode only (no
+web page):
+- **How it runs:** as an unprivileged `glances` user, under systemd, and it starts at boot.
+- **Who can read it:** ufw lets in only the listed addresses.
+- **Useful endpoints:** `/api/4/quicklook` (CPU, RAM), `/api/4/fs` (disks; everything lives on `/`) and `/api/4/mem`.
+- **What it doesn't serve:** process lists and container details. The API has no login, and command lines can carry
+  things that shouldn't leave the server.
+
+Clear the setting and re-run `install.sh` to remove Glances completely.
+
 ## Restricted access for an operations agent (`fcl-ops`)
 
 Set these in `config/firecrawl.env`, then re-run `install.sh`:

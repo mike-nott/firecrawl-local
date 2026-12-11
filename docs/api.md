@@ -140,4 +140,17 @@ In crawls, batch scrapes and search `scrapeOptions`, the AI formats are removed 
 | `/status` | Bearer, or Basic (user: the key's client name; password: the key) | An HTML page: requests and success by day and agent, failure reasons, cache hits, the Google session, and paid-engine spend this month |
 | `/stats` | Bearer | The same as JSON (last 30 days) |
 
+`/stats` also has `now`: totals across every agent and endpoint, for dashboards:
+
+```json
+"now": {
+  "today":     {"requests": 812, "ok": 760, "cache_hits": 140, "median_secs": 2.1, "p95_secs": 14.8},
+  "last_hour": {"requests": 37, "ok": 35, "median_secs": 1.9, "p95_secs": 9.2},
+  "in_flight": 2
+}
+```
+
+- **"today"** is the UTC day, like the rows in `by_day_agent`.
+- **`in_flight`** counts the requests being worked on right now, including extract jobs.
+
 `/status` works in a browser: it asks for a user name and password.

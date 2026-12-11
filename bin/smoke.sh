@@ -322,6 +322,25 @@ except Exception as e: print('BLOCKED', type(e).__name__)"
   fi
 fi
 
+echo "== stats and host stats"
+R=$(api "$BASE/stats")
+echo "$R" | jq -e '.now | (.today | (.requests|type) == "number" and (.ok|type) == "number" and (.cache_hits|type) == "number" and (.median_secs|type) == "number" and (.p95_secs|type) == "number") and (.last_hour | (.requests|type) == "number" and (.median_secs|type) == "number" and (.p95_secs|type) == "number") and (.in_flight|type) == "number"' >/dev/null \
+  && pass "/stats now block (today $(echo "$R" | jq -r '.now.today.requests') requests, median $(echo "$R" | jq -r '.now.today.median_secs')s)" || fail "/stats now block" "$(echo "$R" | jq -c .now)"
+if [ -n "${FC_GLANCES_FROM:-}" ]; then
+  G="http://$FC_LAN_IP:61208/api/4"
+  systemctl is-active --quiet glances && systemctl is-enabled --quiet glances && pass "Glances running and enabled at boot" || fail "Glances service" "$(systemctl is-active glances)"
+  curl -s -m 10 "$G/quicklook" | jq -e 'has("cpu") and has("mem")' >/dev/null && pass "Glances quicklook (cpu, mem)" || fail "Glances quicklook"
+  curl -s -m 10 "$G/fs" | jq -e 'any(.[]; .mnt_point == "/")' >/dev/null && pass "Glances fs lists /" || fail "Glances fs"
+  [ "$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$G/processlist")" != 200 ] && pass "Glances serves no process list" || fail "Glances process list is exposed"
+  O=$(sb "import socket
+s=socket.socket(); s.settimeout(4)
+try: s.connect(('$FC_LAN_IP', 61208)); print('REACHED')
+except Exception as e: print('BLOCKED', type(e).__name__)")
+  echo "$O" | grep -q BLOCKED && pass "stealth-browser cannot reach Glances" || fail "stealth-browser cannot reach Glances" "$O"
+else
+  info "Glances not configured (FC_GLANCES_FROM empty); skipped"
+fi
+
 echo "== network isolation"
 O=$(pw "require('dns').lookup('gateway',(e,a)=>console.log(e?'NORESOLVE':'RESOLVED '+a))")
 echo "$O" | grep -q NORESOLVE && pass "browser container cannot resolve gateway" || fail "browser container cannot resolve gateway" "$O"

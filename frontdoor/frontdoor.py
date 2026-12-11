@@ -1467,6 +1467,48 @@ def do_search(body, headers, warnings):
 
 
 # ------------------------------------------------------------------ stats
+_inflight = [0]
+_inflight_lock = threading.Lock()
+
+
+class InFlight:
+    """Counts requests being worked on right now (for /stats now.in_flight)."""
+    def __enter__(self):
+        with _inflight_lock:
+            _inflight[0] += 1
+
+    def __exit__(self, *a):
+        with _inflight_lock:
+            _inflight[0] -= 1
+
+
+def pct(vals, q):
+    """Nearest-rank percentile of a sorted list; 0 for an empty one."""
+    if not vals:
+        return 0.0
+    return round(vals[max(0, min(len(vals) - 1, int(-(-q * len(vals) // 100)) - 1))], 2)
+
+
+def now_block():
+    """Totals across every agent and endpoint: today (UTC, like by_day_agent) and the last hour."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    out = {}
+    for name, rows in (("today", db("SELECT outcome, cached, secs FROM requests WHERE day=?", (today,))),
+                       ("last_hour", db("SELECT outcome, cached, secs FROM requests WHERE ts>=?",
+                                        (time.time() - 3600,)))):
+        secs = sorted(float(r[2] or 0) for r in rows)
+        b = {"requests": len(rows), "ok": sum(1 for r in rows if r[0] == "ok")}
+        if name == "today":
+            b["cache_hits"] = sum(int(r[1] or 0) for r in rows)
+        b["median_secs"] = round(statistics.median(secs), 2) if secs else 0.0
+        b["p95_secs"] = pct(secs, 95)
+        out[name] = b
+    with _inflight_lock:
+        busy = _inflight[0]
+    out["in_flight"] = busy + sum(1 for j in list(EXTRACT_JOBS.values()) if j.get("result") is None)
+    return out
+
+
 def record(agent, endpoint, dom, outcome, reason, secs, cached=False, attempts=0, credits=0.0):
     now = time.time()
     db("INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -1497,7 +1539,7 @@ def stats(days=30):
     out.sort(key=lambda a: (a["day"], a["agent"]), reverse=True)
     tot = {"requests": sum(a["requests"] for a in out), "ok": sum(a["ok"] for a in out),
            "cache_hits": sum(a["cache_hits"] for a in out), "credits_saved": round(sum(a["credits_saved"] for a in out), 1)}
-    return {"days": days, "totals": tot, "by_day_agent": out, "google_session": google_session_info(), "paid": paid_info(),
+    return {"days": days, "totals": tot, "now": now_block(), "by_day_agent": out, "google_session": google_session_info(), "paid": paid_info(),
             "llm": {"models": BRIDGE.info(), "auto": BRIDGE.auto, "usage": llm_usage(days)}}
 
 
@@ -1779,6 +1821,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def mcp_search(self, m, xagent, client):
         """Answer firecrawl_search ourselves, so depth and engines work and results carry engine provenance."""
+        with InFlight():
+            return self._mcp_search(m, xagent, client)
+
+    def _mcp_search(self, m, xagent, client):
         t0 = time.time()
         args = dict((m.get("params") or {}).get("arguments") or {})
         via = _mcp_clients.get(xagent)
@@ -1798,6 +1844,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def mcp_ai(self, m, name, xagent, client):
         """Answer the AI tools ourselves: firecrawl_extract, firecrawl_classify, firecrawl_models."""
+        with InFlight():
+            return self._mcp_ai(m, name, xagent, client)
+
+    def _mcp_ai(self, m, name, xagent, client):
         t0 = time.time()
         args = dict((m.get("params") or {}).get("arguments") or {})
         via = _mcp_clients.get(xagent)
@@ -1959,6 +2009,12 @@ class Handler(BaseHTTPRequestHandler):
         self.proxy("DELETE", self.path, None)
 
     def do_POST(self):
+        if self.path.split("?")[0].startswith("/v2/"):
+            with InFlight():
+                return self._post()
+        return self._post()
+
+    def _post(self):
         t0 = time.time()
         path = self.path.split("?")[0]
         if path == "/mcp":

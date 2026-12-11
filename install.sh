@@ -235,6 +235,62 @@ else
   echo "  off (FC_OPS_KEY not set)"
 fi
 
+# ------------------------------------------------------------------ host stats for a dashboard (optional)
+step "host stats: Glances (docs/operations.md)"
+GLANCES_VERSION=4.5.10   # API v4; Glances 5 changed the API
+if [ -n "${FC_GLANCES_FROM:-}" ]; then
+  apt-get -y -q install python3-venv >/dev/null
+  id glances >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin glances
+  [ -x /opt/glances/bin/python ] || python3 -m venv /opt/glances
+  if [ "$(/opt/glances/bin/python -c 'import importlib.metadata as m; print(m.version("glances"))' 2>/dev/null)" != "$GLANCES_VERSION" ]; then
+    /opt/glances/bin/pip install -q --disable-pip-version-check "glances[web]==$GLANCES_VERSION"
+  fi
+  cat > /etc/systemd/system/glances.service <<UNIT
+[Unit]
+Description=Glances host stats (REST API only, for a status dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=glances
+Group=glances
+Environment=HOME=/tmp
+# process names and command lines, and container details, stay off the network
+ExecStart=/opt/glances/bin/glances -w --disable-webui -B $FC_LAN_IP -p 61208 --disable-plugin processlist,containers
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable glances >/dev/null 2>&1
+  systemctl restart glances
+  WANT=" $(echo "$FC_GLANCES_FROM" | tr ',' ' ') "
+  for a in $(ufw status | awk '$1 == "61208/tcp" && $2 == "ALLOW" {print $3}'); do
+    [[ "$WANT" == *" $a "* ]] || ufw delete allow from "$a" to any port 61208 proto tcp >/dev/null
+  done
+  for a in $WANT; do ufw allow from "$a" to any port 61208 proto tcp comment 'Glances host stats' >/dev/null; done
+  echo "  Glances $GLANCES_VERSION on $FC_LAN_IP:61208, open to:$WANT"
+else
+  if [ -f /etc/systemd/system/glances.service ]; then
+    systemctl disable --now glances >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/glances.service; systemctl daemon-reload
+    rm -rf /opt/glances
+    id glances >/dev/null 2>&1 && userdel glances
+    for a in $(ufw status | awk '$1 == "61208/tcp" && $2 == "ALLOW" {print $3}'); do
+      ufw delete allow from "$a" to any port 61208 proto tcp >/dev/null
+    done
+    echo "  removed Glances"
+  else
+    echo "  off (FC_GLANCES_FROM not set)"
+  fi
+fi
+
 # ------------------------------------------------------------------ build and start
 step "build and start (the first build takes 5-20 minutes)"
 "$DEST/bin/fcl" compose build -q
