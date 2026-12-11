@@ -119,6 +119,24 @@ Each change is checked with the smoke test and a fixed benchmark ([docs/benchmar
 - image and news search;
 - AI formats inside crawls and batch scrapes (use a single scrape or `/v2/extract`).
 
+## Credits
+
+This project is built on the design in Mark Tempest's
+[self-hosted-firecrawl](https://github.com/mtempest99/self-hosted-firecrawl), which he shared with us as a guide
+before he published it. Most of the architecture comes from his work:
+- the Camoufox stealth browser behind Firecrawl's own API;
+- the front door (retries, `failureReason`, cache, per-host limits, map fallback, usage stats);
+- the MCP filtering and the LLM bridge;
+- short answers from the page instead of the whole page;
+- the egress firewall and the benchmark approach.
+
+What we did differently:
+- search runs through Google and Bing in the browser, instead of Ollama and SearXNG;
+- the language models run on our own machines;
+- remote access is over Tailscale, not a Cloudflare gateway.
+
+See his repo for the original.
+
 ## Licence
 
 MIT, for the code in this repository. Firecrawl itself is AGPL-3.0 and is used unmodified: its published API image,

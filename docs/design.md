@@ -3,6 +3,9 @@
 Why the pieces are the way they are, and what we measured on the way. All of it was built in small steps, each
 measured against a fixed benchmark ([benchmark.md](benchmark.md)) and an ever-growing smoke test.
 
+The overall design follows Mark Tempest's [self-hosted-firecrawl](https://github.com/mtempest99/self-hosted-firecrawl),
+which we worked from as a guide; the README's Credits section lists what we took and where we differ.
+
 ## Firecrawl, mostly stock
 
 - **The API** is Firecrawl's own published image (v2.11), pinned by digest.
