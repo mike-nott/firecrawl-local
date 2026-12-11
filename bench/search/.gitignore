@@ -1,0 +1,3 @@
+# your own lists and every run's output stay out of git (snippets quote page text)
+queries.jsonl
+results/

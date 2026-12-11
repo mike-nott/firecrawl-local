@@ -1,0 +1,16 @@
+# secrets and your own settings: never commit
+.env
+.env.*
+*.key
+*.pem
+secrets/
+tls/
+config/*.env
+!config/*.env.example
+# private working files (your benchmark lists, notes, results)
+local/
+# local noise
+.DS_Store
+__pycache__/
+*.pyc
+*.bak-*

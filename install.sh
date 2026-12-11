@@ -1,0 +1,224 @@
+#!/bin/bash
+# install.sh: install or update firecrawl-local on Ubuntu 24.04. Run as root from a copy of this repository:
+#
+#   cp config/firecrawl.env.example config/firecrawl.env   # then edit it
+#   sudo ./install.sh [--no-harden] [--tailscale] [--no-smoke]
+#
+# Safe to run again (for updates or after changing the config): existing secrets, certificates, keys and data are kept.
+#   --no-harden   leave SSH, ufw, hostname and time zone alone (use this on a machine you manage yourself)
+#   --tailscale   also join your tailnet and serve HTTPS on the tailnet name (docs/tailscale.md)
+#   --no-smoke    skip the smoke test at the end
+set -euo pipefail
+
+SRC=$(cd "$(dirname "$0")" && pwd)
+DEST=/opt/firecrawl
+FIRECRAWL_REPO=https://github.com/firecrawl/firecrawl.git
+FIRECRAWL_TAG=v2.11.0
+HARDEN=1 TAILSCALE=0 SMOKE=1
+for a in "$@"; do
+  case "$a" in
+    --no-harden) HARDEN=0 ;; --tailscale) TAILSCALE=1 ;; --no-smoke) SMOKE=0 ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "install.sh: unknown option $a" >&2; exit 2 ;;
+  esac
+done
+
+step() { printf '\n== %s\n' "$*"; }
+warn() { printf '  WARNING: %s\n' "$*"; }
+die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
+export DEBIAN_FRONTEND=noninteractive
+
+[ "$(id -u)" = 0 ] || die "run as root: sudo ./install.sh"
+. /etc/os-release
+[ "${ID:-}" = ubuntu ] && [ "${VERSION_ID:-}" = 24.04 ] || warn "tested on Ubuntu 24.04 only; this is ${PRETTY_NAME:-unknown}"
+
+# ------------------------------------------------------------------ config
+step "config"
+if [ -f "$SRC/config/firecrawl.env" ]; then
+  CONF_IN="$SRC/config/firecrawl.env"
+elif [ -f "$DEST/config/firecrawl.env" ]; then
+  CONF_IN="$DEST/config/firecrawl.env"
+else
+  die "no config: cp config/firecrawl.env.example config/firecrawl.env, edit it, and run again"
+fi
+set -a; . "$CONF_IN"; set +a
+: "${FC_LAN_IP:?set FC_LAN_IP}" "${FC_LAN_CIDR:?set FC_LAN_CIDR}" "${FC_DNS:?set FC_DNS}"
+FC_HOSTNAME=${FC_HOSTNAME:-firecrawl} FC_WAN_IF=${FC_WAN_IF:-eth0} FC_TZ=${FC_TZ:-Europe/London}
+FC_ADMIN_USER=${FC_ADMIN_USER:-ubuntu}
+ip -4 -o addr show | grep -qw "inet $FC_LAN_IP" || die "FC_LAN_IP $FC_LAN_IP is not an address of this machine"
+ip link show "$FC_WAN_IF" >/dev/null 2>&1 || die "FC_WAN_IF $FC_WAN_IF is not a network interface here"
+in_lan() { python3 -c "import ipaddress,sys; sys.exit(0 if ipaddress.ip_address(sys.argv[1]) in ipaddress.ip_network(sys.argv[2], strict=False) else 1)" "$1" "$FC_LAN_CIDR"; }
+in_lan "$FC_LAN_IP" || die "FC_LAN_IP $FC_LAN_IP is not inside FC_LAN_CIDR $FC_LAN_CIDR"
+echo "  using $CONF_IN"
+
+# ------------------------------------------------------------------ packages and host
+step "packages"
+apt-get update -q
+apt-get -y -q install ca-certificates curl gnupg jq openssl git ufw unattended-upgrades python3 >/dev/null
+[ "$(systemd-detect-virt 2>/dev/null)" = kvm ] && { apt-get -y -q install qemu-guest-agent >/dev/null; systemctl enable --now qemu-guest-agent >/dev/null 2>&1 || true; }
+cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+
+if [ "$HARDEN" = 1 ]; then
+  step "host hardening (skip with --no-harden)"
+  hostnamectl set-hostname "$FC_HOSTNAME"
+  grep -q "^127.0.1.1 $FC_HOSTNAME\$" /etc/hosts || { sed -i '/^127\.0\.1\.1 /d' /etc/hosts; echo "127.0.1.1 $FC_HOSTNAME" >> /etc/hosts; }
+  timedatectl set-timezone "$FC_TZ"
+  # Every open SSH connection must come from the LAN, or SSH and ufw are left alone (sudo hides SSH_CLIENT).
+  OUTSIDE=""
+  for peer in $(ss -Htn state established '( sport = :22 )' 2>/dev/null | awk '{print $NF}' | sed -E 's/^\[?(::ffff:)?//; s/\]?:[0-9]+$//'); do
+    in_lan "$peer" 2>/dev/null || OUTSIDE="$OUTSIDE $peer"
+  done
+  if [ -n "$OUTSIDE" ]; then
+    warn "SSH connections from outside FC_LAN_CIDR ($OUTSIDE): SSH and ufw left unchanged so nobody is locked out"
+  else
+    AK=$(getent passwd "$FC_ADMIN_USER" | cut -d: -f6)/.ssh/authorized_keys
+    if id "$FC_ADMIN_USER" >/dev/null 2>&1 && [ -s "$AK" ]; then
+      printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nAllowUsers %s\n' \
+        "$FC_ADMIN_USER" > /etc/ssh/sshd_config.d/10-hardening.conf
+      sshd -t && systemctl reload ssh
+      echo "  SSH: keys only, user $FC_ADMIN_USER only"
+    else
+      warn "user $FC_ADMIN_USER has no SSH authorized_keys: SSH settings left unchanged"
+    fi
+    ufw default deny incoming >/dev/null
+    ufw default allow outgoing >/dev/null
+    ufw allow from "$FC_LAN_CIDR" to any port 22 proto tcp comment 'SSH from LAN' >/dev/null
+    ufw --force enable >/dev/null
+    echo "  ufw: incoming denied except SSH from $FC_LAN_CIDR (port 443 is limited by the egress firewall)"
+  fi
+fi
+
+step "kernel settings"
+echo nf_conntrack > /etc/modules-load.d/nf_conntrack.conf
+modprobe nf_conntrack
+install -m 0644 "$SRC/host/sysctl-90-firecrawl.conf" /etc/sysctl.d/90-firecrawl.conf
+sysctl --system >/dev/null
+
+step "Docker"
+if ! command -v docker >/dev/null 2>&1; then
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" \
+    > /etc/apt/sources.list.d/docker.list
+  apt-get update -q
+  apt-get -y -q install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >/dev/null
+fi
+mkdir -p /etc/docker
+if ! cmp -s "$SRC/host/docker-daemon.json" /etc/docker/daemon.json; then
+  install -m 0644 "$SRC/host/docker-daemon.json" /etc/docker/daemon.json
+  systemctl restart docker
+fi
+docker compose version
+
+# ------------------------------------------------------------------ files
+step "files in $DEST"
+install -d -m 0750 "$DEST" "$DEST/config"
+(cd "$SRC" && tar cf - compose.yaml bin frontdoor stealth-browser gateway host config/firecrawl.env.example) | (cd "$DEST" && tar xf - --no-same-owner)
+chmod 755 "$DEST"/bin/*
+# the helper was called fc before (a name bash keeps for a builtin): remove the old copy and link
+rm -f "$DEST/bin/fc" "$DEST/bin/google-signin.sh"
+[ "$(readlink /usr/local/bin/fc 2>/dev/null)" = "$DEST/bin/fc" ] && rm -f /usr/local/bin/fc
+[ "$CONF_IN" = "$DEST/config/firecrawl.env" ] || install -m 0640 "$CONF_IN" "$DEST/config/firecrawl.env"
+if [ ! -d "$DEST/src/.git" ]; then
+  git clone -q --depth 1 --branch "$FIRECRAWL_TAG" "$FIRECRAWL_REPO" "$DEST/src"
+elif ! git -C "$DEST/src" tag --points-at HEAD | grep -qx "$FIRECRAWL_TAG"; then
+  git -C "$DEST/src" fetch -q --depth 1 origin tag "$FIRECRAWL_TAG"
+  git -C "$DEST/src" checkout -q "$FIRECRAWL_TAG"
+fi
+echo "  Firecrawl source: $FIRECRAWL_TAG"
+
+step "secrets (kept if present)"
+if [ ! -f "$DEST/.env" ]; then
+  umask 077
+  printf 'POSTGRES_PASSWORD=%s\nBULL_AUTH_KEY=%s\n' "$(openssl rand -hex 24)" "$(openssl rand -hex 24)" > "$DEST/.env"
+  umask 022
+  echo "  created .env"
+fi
+install -d -m 0700 "$DEST/secrets" "$DEST/tls"
+if [ ! -f "$DEST/secrets/search_keys.env" ]; then
+  printf '# Paid search engines: put a key after = to enable one (docs/search.md), then: sudo fcl restart frontdoor\nPARALLEL_SEARCH_API_KEY=\nEXA_API_KEY=\nTAVILY_API_KEY=\n' \
+    > "$DEST/secrets/search_keys.env"
+fi
+chown root:10002 "$DEST/secrets/search_keys.env"  # readable by the front door's user (uid/gid 10002) only
+chmod 640 "$DEST/secrets/search_keys.env"
+T="$DEST/tls"
+if [ ! -f "$T/ca.key" ]; then
+  openssl ecparam -name prime256v1 -genkey -noout -out "$T/ca.key"
+  openssl req -x509 -new -key "$T/ca.key" -sha256 -days 3650 -subj "/CN=firecrawl-local CA ($FC_HOSTNAME)" -out "$T/ca.crt"
+  echo "  created a local certificate authority (10 years)"
+fi
+if [ ! -f "$T/server.crt" ] || ! openssl x509 -in "$T/server.crt" -noout -ext subjectAltName 2>/dev/null | grep -q "IP Address:$FC_LAN_IP\b" \
+   || ! openssl x509 -in "$T/server.crt" -noout -checkend 2592000 >/dev/null; then
+  printf 'subjectAltName=DNS:%s,DNS:%s.lan,IP:%s\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n' \
+    "$FC_HOSTNAME" "$FC_HOSTNAME" "$FC_LAN_IP" > "$T/server.ext"
+  openssl ecparam -name prime256v1 -genkey -noout -out "$T/server.key"
+  openssl req -new -key "$T/server.key" -subj "/CN=$FC_HOSTNAME" -out "$T/server.csr"
+  openssl x509 -req -in "$T/server.csr" -CA "$T/ca.crt" -CAkey "$T/ca.key" -CAcreateserial -days 730 -sha256 \
+    -extfile "$T/server.ext" -out "$T/server.crt" 2>/dev/null
+  rm -f "$T/server.csr"
+  echo "  created the server certificate (2 years) for $FC_HOSTNAME and $FC_LAN_IP"
+fi
+chmod 600 "$T"/*.key; chmod 644 "$T"/*.crt
+NEW_KEY=0
+if [ ! -s "$DEST/secrets/api_keys.map" ]; then
+  echo
+  "$DEST/bin/fcl" key add "$FC_ADMIN_USER"
+  NEW_KEY=1
+fi
+
+step "egress firewall"
+install -d /etc/systemd/system/docker.service.d
+install -m 0644 "$SRC/host/docker.service.d-10-egress.conf" /etc/systemd/system/docker.service.d/10-egress.conf
+systemctl daemon-reload
+"$DEST/bin/egress-firewall.sh"
+ln -sf "$DEST/bin/fcl" /usr/local/bin/fcl
+
+# ------------------------------------------------------------------ build and start
+step "build and start (the first build takes 10-20 minutes)"
+"$DEST/bin/fcl" compose build -q
+"$DEST/bin/fcl" up --remove-orphans
+printf '  waiting for the services to be healthy'
+for _ in $(seq 1 60); do
+  bad=$("$DEST/bin/fcl" compose ps --format '{{.Service}} {{.Health}}' | awk '$2 != "" && $2 != "healthy"' | wc -l)
+  [ "$bad" = 0 ] && break
+  printf '.'; sleep 5
+done
+echo
+"$DEST/bin/fcl" compose ps --format 'table {{.Service}}\t{{.Status}}'
+
+# ------------------------------------------------------------------ Tailscale (optional)
+if [ "$TAILSCALE" = 1 ]; then
+  step "Tailscale"
+  if ! command -v tailscale >/dev/null 2>&1; then
+    install -d -m 0755 /usr/share/keyrings
+    curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+    curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
+    apt-get update -q && apt-get -y -q install tailscale >/dev/null
+  fi
+  ufw allow in on tailscale0 to any port 443 proto tcp comment 'firecrawl-local over Tailscale' >/dev/null
+  ufw allow 41641/udp comment 'Tailscale direct connections' >/dev/null
+  echo "  Open the link below and approve this machine (nothing else is needed on the tailnet)."
+  tailscale up --hostname="$FC_HOSTNAME" --accept-dns=false --netfilter-mode=nodivert
+  tailscale set --auto-update
+  tailscale serve --bg --https=443 "https+insecure://$FC_LAN_IP:443"
+fi
+
+# ------------------------------------------------------------------ check
+if [ "$SMOKE" = 1 ]; then
+  step "smoke test"
+  "$DEST/bin/fcl" smoke || warn "some smoke checks failed (see above); sudo fcl smoke runs them again"
+fi
+
+step "done"
+"$DEST/bin/fcl" status
+cat <<EOF
+
+Next:
+  - Copy $DEST/tls/ca.crt to each computer that uses the LAN address (not needed over Tailscale).
+  - Set up your AI clients: docs/mcp.md.  Add keys per client: sudo fcl key add <name>.
+$( [ "$NEW_KEY" = 1 ] && echo "  - Store the API key printed above now; it is not shown again." )
+EOF

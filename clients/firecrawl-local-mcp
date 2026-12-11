@@ -1,0 +1,54 @@
+#!/bin/sh
+# firecrawl-local-mcp: connects an AI client (Claude Code, Claude Desktop, Codex, Cursor...) to a firecrawl-local
+# server's MCP endpoint. It is a stdio MCP server for the client, relaying to the server over HTTPS with mcp-remote.
+# Install: copy to ~/.local/bin/ and chmod +x; see docs/mcp.md.
+#
+# Settings: environment variables, or the same names in ~/.config/firecrawl-local/client.env
+#   FIRECRAWL_MCP_URL    https://<server>/mcp (a Tailscale name, or the LAN address)          required
+#   FIRECRAWL_API_KEY    the key itself (better: leave unset and use the Keychain or a key file)
+#   FIRECRAWL_KEYCHAIN   macOS Keychain item "service/account" holding the key  (default firecrawl-local/<your user>)
+#   FIRECRAWL_KEY_FILE   a file holding only the key, chmod 600  (default ~/.config/firecrawl-local/api_key)
+#   FIRECRAWL_CA         the server's local CA, for LAN addresses  (default ~/.config/firecrawl-local/ca.crt)
+#   FIRECRAWL_AGENT      the name this machine shows under on /status  (default: the host name)
+#
+# mcp-remote expands ${VAR} in header values itself, so the key never appears in arguments or config files.
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/firecrawl-local"
+if [ -r "$CONF_DIR/client.env" ]; then
+  # only known settings are read from the file; anything set in the environment wins
+  while IFS='=' read -r k v; do
+    case "$k" in
+      FIRECRAWL_MCP_URL|FIRECRAWL_KEYCHAIN|FIRECRAWL_KEY_FILE|FIRECRAWL_CA|FIRECRAWL_AGENT)
+        v=$(printf '%s' "$v" | sed -e 's/^["'\'']//' -e 's/["'\'']$//')
+        eval "[ -n \"\${$k:-}\" ] || $k=\$v" ;;
+    esac
+  done < "$CONF_DIR/client.env"
+fi
+die() { echo "firecrawl-local-mcp: $*" >&2; exit 1; }
+
+URL="${FIRECRAWL_MCP_URL:-}"
+[ -n "$URL" ] || die "set FIRECRAWL_MCP_URL (e.g. in $CONF_DIR/client.env)"
+
+KEY="${FIRECRAWL_API_KEY:-}"
+if [ -z "$KEY" ] && command -v security >/dev/null 2>&1; then
+  KC="${FIRECRAWL_KEYCHAIN:-firecrawl-local/$(id -un)}"
+  KEY=$(security find-generic-password -s "${KC%%/*}" -a "${KC#*/}" -w 2>/dev/null) || KEY=""
+fi
+if [ -z "$KEY" ]; then
+  KF="${FIRECRAWL_KEY_FILE:-$CONF_DIR/api_key}"
+  [ -r "$KF" ] && KEY=$(tr -d ' \r\n' < "$KF")
+fi
+[ -n "$KEY" ] || die "no API key: put it in the macOS Keychain (docs/mcp.md), or in $CONF_DIR/api_key (chmod 600)"
+
+# The server's own certificate is from its local CA; Tailscale names have a public certificate and need nothing.
+case "$URL" in
+  *.ts.net/*|*.ts.net) ;;
+  *) CA="${FIRECRAWL_CA:-$CONF_DIR/ca.crt}"
+     if [ -r "$CA" ]; then NODE_EXTRA_CA_CERTS="$CA"; export NODE_EXTRA_CA_CERTS; fi ;;
+esac
+
+FC_AUTH="Bearer $KEY"
+FC_AGENT="${FIRECRAWL_AGENT:-$(scutil --get LocalHostName 2>/dev/null || hostname -s)}"
+export FC_AUTH FC_AGENT
+unset KEY FIRECRAWL_API_KEY
+exec npx -y mcp-remote@0.18.1 "$URL" --transport http-only \
+  --header 'Authorization:${FC_AUTH}' --header 'X-Agent:${FC_AGENT}'

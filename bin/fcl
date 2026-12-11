@@ -1,0 +1,100 @@
+#!/bin/bash
+# fcl: day-to-day control of a firecrawl-local server. Run as root (sudo) on the server.
+#   fcl up | down | restart [service] | ps | logs [service] | build [service]
+#   fcl compose <docker compose arguments>     any other docker compose command, with the config applied
+#   fcl smoke                                  run the smoke test
+#   fcl status                                 container health and the addresses to use
+#   fcl key add <client> | key list | key revoke <client>
+#   fcl google-signin                          sign a Google account in for search (VNC, one-time password)
+#   fcl firewall                               re-apply the egress firewall
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+CONF="$ROOT/config/firecrawl.env"
+MAP="$ROOT/secrets/api_keys.map"
+
+[ "$(id -u)" = 0 ] || { echo "fcl: run as root (sudo fcl ...)" >&2; exit 1; }
+[ -r "$CONF" ] || { echo "fcl: $CONF not found; run install.sh first" >&2; exit 1; }
+set -a; . "$CONF"; set +a
+export COMPOSE_ENV_FILES="$CONF,$ROOT/.env"
+cd "$ROOT"
+dc() { docker compose "$@"; }
+
+valid_client() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]{0,39}$ ]] || { echo "fcl: client names use a-z, 0-9, - and _" >&2; exit 1; }; }
+
+# The gateway mounts the key file directly, so it is rewritten in place (same inode) and nginx is reloaded.
+write_map() {
+  local tmp; tmp=$(mktemp)
+  cat > "$tmp"  # all input first: the pipeline feeding this may still be reading $MAP
+  cat "$tmp" > "$MAP"; rm -f "$tmp"; chmod 600 "$MAP"
+  dc exec -T gateway nginx -s reload >/dev/null 2>&1 && sleep 2 || true  # new workers take over within a second
+}
+
+key_add() {
+  local client=$1 key b64
+  valid_client "$client"
+  touch "$MAP"; chmod 600 "$MAP"
+  if grep -Eq "\" \"?$client\"?;\$" "$MAP"; then echo "fcl: client '$client' already has a key (fcl key revoke $client first)" >&2; exit 1; fi
+  key="fc-$(openssl rand -hex 16)"
+  b64=$(printf '%s:%s' "$client" "$key" | base64 -w0)
+  { cat "$MAP"; printf '"Bearer %s" %s;\n"Basic %s" %s;\n' "$key" "$client" "$b64" "$client"; } | write_map
+  echo "API key for '$client' (shown once; store it in a password manager or your Keychain):"
+  echo "  $key"
+  echo "Status page login: user '$client', password: the key."
+}
+
+key_list() { [ -r "$MAP" ] && sed -nE 's/^"Bearer [^"]+" "?([^";]+)"?;$/\1/p' "$MAP" | sort -u || true; }
+
+key_revoke() {
+  local client=$1
+  valid_client "$client"
+  grep -Eq "\" \"?$client\"?;\$" "$MAP" || { echo "fcl: no key for '$client'" >&2; exit 1; }
+  grep -Ev "\" \"?$client\"?;\$" "$MAP" | write_map
+  echo "Revoked '$client'."
+}
+
+google_signin() {
+  cleanup() { docker rm -f fc-google-signin >/dev/null 2>&1 || true; }
+  trap cleanup EXIT
+  trap 'exit 130' INT TERM HUP
+  cleanup
+  echo "Opening a browser on the server for Google sign-in (15-minute limit)."
+  echo "Use a spare Google account, not your personal one."
+  dc --profile signin run --rm --service-ports --name fc-google-signin google-signin
+}
+
+status() {
+  dc ps --format 'table {{.Service}}\t{{.Status}}'
+  echo
+  echo "API and MCP (LAN):  https://$FC_LAN_IP  (local CA: $ROOT/tls/ca.crt)"
+  if command -v tailscale >/dev/null 2>&1; then
+    local ts; ts=$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//')
+    [ -n "$ts" ] && echo "API and MCP (Tailscale):  https://$ts"
+  fi
+  echo "Status page:  /status (user: client name, password: its key)"
+  echo "Clients with keys: $(key_list | tr '\n' ' ')"
+}
+
+cmd=${1:-help}; shift || true
+case "$cmd" in
+  up) dc up -d "$@" ;;
+  down) dc down "$@" ;;
+  restart) dc restart "$@" ;;
+  ps) dc ps "$@" ;;
+  logs) dc logs --tail 200 -f "$@" ;;
+  build) dc build "$@" && dc up -d ;;
+  compose) dc "$@" ;;
+  smoke) exec "$ROOT/bin/smoke.sh" ;;
+  status) status ;;
+  key)
+    sub=${1:-}; shift || true
+    case "$sub" in
+      add) key_add "${1:?usage: fcl key add <client>}" ;;
+      list) key_list ;;
+      revoke) key_revoke "${1:?usage: fcl key revoke <client>}" ;;
+      *) echo "usage: fcl key add <client> | list | revoke <client>" >&2; exit 2 ;;
+    esac ;;
+  google-signin) google_signin ;;
+  firewall) "$ROOT/bin/egress-firewall.sh" ;;
+  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; [ "$cmd" = help ] || exit 2 ;;
+esac

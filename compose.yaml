@@ -1,0 +1,269 @@
+# firecrawl-local: self-hosted Firecrawl v2.11 behind a gateway and front door, with a stealth browser.
+# Run it with bin/fcl (it passes config/firecrawl.env and .env to docker compose); never edit values here, set them in
+# config/firecrawl.env. Images are pinned by digest; playwright-service and nuq-postgres are built from src/ (Firecrawl,
+# tag v2.11.0, cloned by install.sh).
+name: firecrawl
+
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  api:
+    image: ghcr.io/firecrawl/firecrawl:2.11.1@sha256:4455a915d3d0585a139dbd534a0d990b2b8aaa2df951eddeb3e8690da2bb087d
+    command: node dist/src/harness.js --start-docker
+    restart: unless-stopped
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3002"
+      EXTRACT_WORKER_PORT: "3004"
+      WORKER_PORT: "3005"
+      ENV: local
+      HARNESS_STARTUP_TIMEOUT_MS: "60000"
+      REDIS_URL: redis://redis:6379
+      REDIS_RATE_LIMIT_URL: redis://redis:6379
+      PLAYWRIGHT_MICROSERVICE_URL: http://stealth-browser:3000/scrape
+      NUQ_RABBITMQ_URL: amqp://rabbitmq:5672
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: postgres
+      POSTGRES_HOST: nuq-postgres
+      POSTGRES_PORT: "5432"
+      USE_DB_AUTHENTICATION: "false"
+      BULL_AUTH_KEY: ${BULL_AUTH_KEY:?set in .env}
+      NUM_WORKERS_PER_QUEUE: "${FC_API_WORKERS:-8}"
+      CRAWL_CONCURRENT_REQUESTS: "${FC_CRAWL_CONCURRENCY:-10}"
+      MAX_CONCURRENT_JOBS: "${FC_MAX_JOBS:-5}"
+      BROWSER_POOL_SIZE: "${FC_BROWSER_POOL:-5}"
+      LOGGING_LEVEL: info
+    ulimits:
+      nofile: { soft: 65535, hard: 65535 }
+    cpus: ${FC_API_CPUS:-4.0}
+    mem_limit: ${FC_API_MEM:-8G}
+    memswap_limit: ${FC_API_MEM:-8G}
+    depends_on:
+      redis: { condition: service_started }
+      playwright-service: { condition: service_started }
+      stealth-browser: { condition: service_started }
+      rabbitmq: { condition: service_healthy }
+      nuq-postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/v0/health/liveness').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks: [backend, llm]
+    logging: *logging
+
+  playwright-service:
+    image: local/playwright-service:v2.11.0
+    build: src/apps/playwright-service-ts
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      BLOCK_MEDIA: "true"
+      MAX_CONCURRENT_PAGES: "10"
+    cpus: ${FC_PLAYWRIGHT_CPUS:-1.0}
+    mem_limit: ${FC_PLAYWRIGHT_MEM:-2G}
+    memswap_limit: ${FC_PLAYWRIGHT_MEM:-2G}
+    tmpfs:
+      - /tmp/.cache:noexec,nosuid,size=1g
+    networks: [backend]
+    logging: *logging
+
+  stealth-browser:
+    image: local/stealth-browser:camoufox-0.5.9
+    build: ./stealth-browser
+    init: true
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      MAX_CONCURRENT_PAGES: "${FC_BROWSER_PAGES:-5}"
+      RECYCLE_AFTER_CONTEXTS: "300"
+      FALLBACK_URL: http://playwright-service:3000/scrape
+      FC_LANG: ${FC_LANG:-en-GB}
+      FC_TZ: ${FC_TZ:-Europe/London}
+    cpus: ${FC_BROWSER_CPUS:-4.0}
+    mem_limit: ${FC_BROWSER_MEM:-10G}
+    memswap_limit: ${FC_BROWSER_MEM:-10G}
+    shm_size: 1g
+    volumes:
+      - browser-state:/state
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:3000/health', timeout=25).status == 200 else 1)"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 60s
+    networks: [backend]
+    logging: *logging
+
+  # By-hand Google sign-in for search (bin/fcl google-signin). Runs only on demand; VNC is published on the LAN
+  # address only while it runs, with a one-time password.
+  google-signin:
+    image: local/stealth-browser:camoufox-0.5.9
+    profiles: ["signin"]
+    command: ["python", "/app/google_signin.py"]
+    environment:
+      FC_LANG: ${FC_LANG:-en-GB}
+      FC_TZ: ${FC_TZ:-Europe/London}
+      FC_LAN_IP: ${FC_LAN_IP}
+    cpus: 2.0
+    mem_limit: 4G
+    shm_size: 1g
+    volumes:
+      - browser-state:/state
+    ports:
+      - "${FC_LAN_IP:?set FC_LAN_IP in config/firecrawl.env}:5900:5900"
+    networks: [backend]
+    logging: *logging
+
+  redis:
+    image: redis:8-alpine@sha256:2bde1a2433be5f310d1be735ac9024348caee9e03de84e20f17bc324d8c04177
+    command: redis-server --bind 0.0.0.0 --protected-mode no
+    restart: unless-stopped
+    networks: [backend]
+    logging: *logging
+
+  rabbitmq:
+    image: rabbitmq:3.13-management@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [backend]
+    logging: *logging
+
+  nuq-postgres:
+    image: local/nuq-postgres:v2.11.0
+    build: src/apps/nuq-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: postgres
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    networks: [backend]
+    logging: *logging
+
+  frontdoor:
+    image: local/frontdoor:1
+    build: ./frontdoor
+    init: true
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:3002
+      PORT: "8080"
+      MCP_HOST: firecrawl-mcp
+      MCP_PORT: "3000"
+      PAID_CAP_USD: "${PAID_CAP_USD:-50}"  # per paid engine per calendar month
+      PAID_CAP_USD_PARALLEL: "${PAID_CAP_USD_PARALLEL:-}"
+      PAID_CAP_USD_EXA: "${PAID_CAP_USD_EXA:-}"
+      PAID_CAP_USD_TAVILY: "${PAID_CAP_USD_TAVILY:-}"
+      FC_COUNTRY: ${FC_COUNTRY:-gb}
+      FC_LANG: ${FC_LANG:-en-GB}
+      FC_SEARCH_ENGINES: ${FC_SEARCH_ENGINES:-google,bing}
+      GOOGLE_GAP_S: "${GOOGLE_GAP_S:-15}"
+      BING_GAP_S: "${BING_GAP_S:-2}"
+      # Browser versions the named identities claim; keep them equal to the stealth-browser's Camoufox Firefox and
+      # Playwright Chromium (the smoke test checks both).
+      FIREFOX_MAJOR: "158"
+      CHROME_MAJOR: "151"
+    cpus: 1.0
+    mem_limit: 1G
+    volumes:
+      - frontdoor-data:/data
+      - ./secrets/search_keys.env:/secrets/search_keys.env:ro
+    depends_on:
+      api: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=5).status == 200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks: [llm]
+    logging: *logging
+
+  firecrawl-mcp:
+    image: ghcr.io/firecrawl/firecrawl-mcp-server@sha256:32974bf1672dbfec1f71fcb8d45bf0e62e8568fdfc96e20ab38a6a52c16d9a42
+    restart: unless-stopped
+    environment:
+      HTTP_STREAMABLE_SERVER: "true"
+      FASTMCP_STATELESS: "true"
+      HOST: 0.0.0.0
+      PORT: "3000"
+      FIRECRAWL_API_URL: http://frontdoor:8080
+      FIRECRAWL_MCP_ALLOWED_HOSTS: firecrawl-mcp
+      FIRECRAWL_NO_SEARCH_FEEDBACK: "true"
+      FIRECRAWL_NO_ENDPOINT_FEEDBACK: "true"
+      FIRECRAWL_MCP_LIBRARY_SKILLS: "false"
+    cpus: 1.0
+    mem_limit: 1G
+    depends_on:
+      frontdoor: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    networks: [llm]
+    logging: *logging
+
+  gateway:
+    image: nginx:stable-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    restart: unless-stopped
+    ulimits:
+      nofile: { soft: 65535, hard: 65535 }
+    ports:
+      - "${FC_LAN_IP:?set FC_LAN_IP in config/firecrawl.env}:443:443"
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./tls/server.crt:/tls/server.crt:ro
+      - ./tls/server.key:/tls/server.key:ro
+      - ./secrets/api_keys.map:/secrets/api_keys.map:ro
+    depends_on:
+      api: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--no-check-certificate", "https://127.0.0.1/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks: [llm]
+    logging: *logging
+
+networks:
+  backend:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-fc-backend
+    ipam:
+      config:
+        - subnet: ${FC_BACKEND_SUBNET:-172.30.1.0/24}
+  llm:
+    driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.name: br-fc-llm
+    ipam:
+      config:
+        - subnet: ${FC_LLM_SUBNET:-172.30.2.0/24}
+
+volumes:
+  pgdata:
+  browser-state:
+  frontdoor-data:

@@ -1,0 +1,10 @@
+{"id": "e01", "url": "https://example.com/", "domain": "example.com", "project": "example", "group": "control"}
+{"id": "e02", "url": "https://en.wikipedia.org/wiki/Web_scraping", "domain": "en.wikipedia.org", "project": "example", "group": "control"}
+{"id": "e03", "url": "https://quotes.toscrape.com/js/", "domain": "quotes.toscrape.com", "project": "example", "group": "control"}
+{"id": "e04", "url": "https://books.toscrape.com/", "domain": "books.toscrape.com", "project": "example", "group": "control"}
+{"id": "e05", "url": "https://www.gov.uk/browse/driving", "domain": "www.gov.uk", "project": "example", "group": "control"}
+{"id": "e06", "url": "https://www.bbc.co.uk/news", "domain": "www.bbc.co.uk", "project": "example", "group": "control"}
+{"id": "e07", "url": "https://github.com/firecrawl/firecrawl", "domain": "github.com", "project": "example", "group": "control"}
+{"id": "e08", "url": "https://news.ycombinator.com/", "domain": "news.ycombinator.com", "project": "example", "group": "control"}
+{"id": "e09", "url": "https://www.python.org/downloads/", "domain": "www.python.org", "project": "example", "group": "control"}
+{"id": "e10", "url": "https://httpbin.org/status/404", "domain": "httpbin.org", "project": "example", "group": "not_found"}
