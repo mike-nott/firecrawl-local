@@ -1,0 +1,26 @@
+{
+  "_comment": "Copy to config/models.json and edit; see docs/llm.md. Addresses must be IP addresses. 'serves' is a regex matched against the ids the server lists at /v1/models ('.*' = whatever it is serving). 'auto' is the order tried when a request names no model; models left out of it are used only when named. 'fallback' is tried when a model is down or fails.",
+  "auto": ["fast", "large"],
+  "models": {
+    "fast": {
+      "url": "http://192.0.2.20:11434/v1",
+      "kind": "chat",
+      "serves": "qwen",
+      "fallback": "large",
+      "good_for": "quick extraction, summaries and questions on single pages"
+    },
+    "large": {
+      "url": "http://192.0.2.21:8000/v1",
+      "kind": "chat",
+      "serves": ".*",
+      "fallback": "fast",
+      "good_for": "harder reasoning, many pages at once, very long pages; slower"
+    },
+    "classifier": {
+      "url": "http://192.0.2.22:8080/v1",
+      "kind": "systemone",
+      "serves": "clef",
+      "good_for": "classification with probabilities: choice, yes/no and score"
+    }
+  }
+}

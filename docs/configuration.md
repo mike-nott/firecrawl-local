@@ -71,8 +71,16 @@ The front door, MCP server and gateway use 1 CPU and 1 GB or less each.
 | `FC_BACKEND_SUBNET` | `172.30.1.0/24` | API, browsers, queue and database |
 | `FC_LLM_SUBNET` | `172.30.2.0/24` | Gateway, front door, MCP server and API |
 | `FC_DOCKER_RANGE` | `172.30.0.0/16` | Must contain both of the above. The firewall uses it to recognise this stack's containers. |
+| `FC_FRONTDOOR_IP` | `172.30.2.10` | The front door's fixed address. Only it may reach your language models. |
+| `FC_LLM_DYNAMIC_RANGE` | `172.30.2.128/25` | Where Docker places the other containers on `llm`. It must not contain `FC_FRONTDOOR_IP`. |
 
 Change these only if they clash with networks you already use. Then run `sudo fcl down`, `sudo ./install.sh`.
+
+## Language models
+
+Optional. Your models go in a second file, `config/models.json` (start from `config/models.json.example`); it is
+copied to the server like the main config. See [llm.md](llm.md). After editing the server's copy, run
+`sudo fcl models`.
 
 ## Smoke test
 

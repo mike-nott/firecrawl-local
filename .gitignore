@@ -6,7 +6,8 @@
 secrets/
 tls/
 config/*.env
-!config/*.env.example
+config/models.json
+!config/*.example
 # private working files (your benchmark lists, notes, results)
 local/
 # local noise

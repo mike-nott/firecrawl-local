@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urljoin, urlparse
 
+import llm
+
 API = os.environ.get("API_URL", "http://api:3002")
 SEARCH_TTL = 24 * 3600
 MCP_HOST = os.environ.get("MCP_HOST", "firecrawl-mcp")
@@ -28,8 +30,8 @@ SELF-HOSTED SERVER NOTES (these override anything above that conflicts):
   pixel, googlebot, googlebot-mobile, bingbot), mobile: true, userAgent and location {country, languages} (language,
   region and time zone; e.g. {"country": "de"}). The IP stays in @IPC@, so sites that choose content by IP still show
   the version for @IPC@. Crawler identities are for SEO checks; big sites often refuse them from this IP.
-- There are no proxies: the proxy option is ignored, and the query, question and highlights formats are not available.
-- Failed results carry failureReason. What to do:
+- There are no proxies: the proxy option is ignored.
+@AI@- Failed results carry failureReason. What to do:
   antibot -> the site blocks this server; use a cloud scraper instead, do not retry here.
   js_empty -> retry once with waitFor: 3000.
   dns or not_found -> the address is wrong or gone; fix the URL, do not escalate to a cloud scraper.
@@ -58,7 +60,7 @@ SCRAPE_OPTS = {"formats", "headers", "includeTags", "excludeTags", "onlyMainCont
                "parsers", "actions", "location", "skipTlsVerification", "removeBase64Images", "fastMode", "useMock",
                "blockAds", "proxy", "maxAge", "minAge", "storeInCache", "lockdown", "identity"}
 ALLOWED = {
-    "/v2/scrape": SCRAPE_OPTS | COMMON | {"url"},
+    "/v2/scrape": SCRAPE_OPTS | COMMON | {"url", "model", "think"},
     "/v2/batch/scrape": SCRAPE_OPTS | COMMON | {"urls", "webhook", "appendToId", "ignoreInvalidURLs", "maxConcurrency"},
     "/v2/crawl": COMMON | {"url", "includePaths", "excludePaths", "maxDiscoveryDepth", "limit", "crawlEntireDomain",
                            "allowExternalLinks", "allowSubdomains", "ignoreRobotsTxt", "robotsUserAgent", "sitemap",
@@ -70,7 +72,8 @@ ALLOWED = {
     "/v2/map": COMMON | {"url", "includeSubdomains", "ignoreQueryParameters", "search", "sitemap", "limit", "timeout",
                          "useMock", "filterByPath", "useIndex", "ignoreCache", "location", "headers"},
 }
-LLM_FORMATS = {"query", "question", "highlights"}
+# Firecrawl's AI formats: answered by the LLM bridge (llm.py) on a single scrape, removed everywhere else.
+AI_FORMATS = {"summary", "json", "question", "query", "highlights"}
 CHALLENGE = re.compile(r"just a moment|verify (that )?you are (a )?human|are you a robot|access denied|captcha|"
                        r"enable javascript and cookies|attention required|checking your browser|pardon our interruption|"
                        r"request unsuccessful\. incapsula", re.I)
@@ -95,7 +98,11 @@ CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT, counted INTEGER
 CREATE TABLE IF NOT EXISTS mcp_tokens (token TEXT PRIMARY KEY, label TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS paid_usage (ts REAL, month TEXT, engine TEXT, usd REAL, query_hash TEXT);
 CREATE INDEX IF NOT EXISTS paid_usage_month ON paid_usage(month, engine);
+CREATE TABLE IF NOT EXISTS llm_calls (ts REAL, day TEXT, agent TEXT, feature TEXT, model TEXT, served TEXT, ok INTEGER,
+  secs REAL, in_tokens INTEGER, out_tokens INTEGER, fell_back INTEGER, reason TEXT);
+CREATE INDEX IF NOT EXISTS llm_calls_day ON llm_calls(day);
 """)
+BRIDGE = llm.Bridge()
 
 
 def db(sql, args=(), one=False):
@@ -271,6 +278,26 @@ def sanitize(path, body, warnings):
         ident = apply_identity(body, warnings)
         if ident and path == "/v2/scrape":
             body["_identity"] = ident
+    if path == "/v2/scrape":
+        model, think = body.pop("model", None), body.pop("think", None)
+        fmts = body.get("formats") if isinstance(body.get("formats"), list) else []
+        ai = [f for f in fmts if fmt_name(f) in AI_FORMATS]
+        if ai and BRIDGE.chat_enabled():
+            # the page is fetched as markdown; the bridge answers the AI formats from it afterwards
+            body["_llm"] = {"formats": ai, "model": model, "think": bool(think),
+                            "keep_markdown": "markdown" in [fmt_name(f) for f in fmts]}
+            # the AI reads the whole page unless told otherwise: contact details, prices and addresses are often in
+            # headers, footers and sidebars that main-content extraction drops (checked 11 Dec on real pages)
+            body.setdefault("onlyMainContent", False)
+            body["formats"] = [f for f in fmts if fmt_name(f) not in AI_FORMATS]
+            if "markdown" not in [fmt_name(f) for f in body["formats"]]:
+                body["formats"].append("markdown")
+        elif ai:
+            for f in ai:
+                warnings.append(f"format '{fmt_name(f)}' needs a language model, and none is configured on this "
+                                "server; removed")
+        elif model or think:
+            warnings.append("model and think apply only to the AI formats (json, summary, question, highlights)")
     if isinstance(body.get("scrapeOptions"), dict):
         apply_identity(body["scrapeOptions"], warnings)
     targets = [body]
@@ -281,10 +308,11 @@ def sanitize(path, body, warnings):
             warnings.append(f"proxy '{t['proxy']}' is not available on this server; used 'basic'")
             t["proxy"] = "basic"
         if isinstance(t.get("formats"), list):
-            keep = [f for f in t["formats"] if fmt_name(f) not in LLM_FORMATS]
+            keep = [f for f in t["formats"] if fmt_name(f) not in AI_FORMATS]
             for f in t["formats"]:
-                if fmt_name(f) in LLM_FORMATS:
-                    warnings.append(f"format '{fmt_name(f)}' is not available on this server yet; removed")
+                if fmt_name(f) in AI_FORMATS:
+                    warnings.append(f"format '{fmt_name(f)}' works here only on a single scrape, or use /v2/extract; "
+                                    "removed")
             t["formats"] = keep or ["markdown"]
     return body
 
@@ -592,6 +620,211 @@ def do_map(body, headers, warnings):
     meta["fallback"] = "link_crawl"
     meta["stock_links"] = len(links)
     return 200, {"success": True, "links": [{"url": u} for u in found], "frontdoor": meta}, meta, len(found)
+
+
+# ------------------------------------------------------------------ LLM bridge (step 12): AI formats, extract, classify
+EXTRACT_JOBS = {}  # id -> {"created", "status", "result"}; kept in memory for a day
+EXTRACT_TTL = 24 * 3600
+LLM_STATUS = {"llm_bad_request": 400, "llm_unavailable": 503, "llm_failed": 502}
+AI_TOOLS = {"firecrawl_extract", "firecrawl_classify", "firecrawl_models"}
+EXTRACT_SCRAPE_KEYS = {"onlyMainContent", "includeTags", "excludeTags", "waitFor", "timeout", "headers", "location",
+                       "mobile", "identity", "maxAge", "skipTlsVerification", "blockAds"}
+
+
+def record_llm(agent, feature, meta, ok, reason=None):
+    meta = meta or {}
+    db("INSERT INTO llm_calls VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+       (time.time(), datetime.now(timezone.utc).strftime("%Y-%m-%d"), agent, feature, meta.get("model") or "",
+        meta.get("served") or "", int(ok), float(meta.get("seconds") or 0), int(meta.get("input_tokens") or 0),
+        int(meta.get("output_tokens") or 0), int(bool(meta.get("fallback_from"))), reason or ""))
+
+
+def ai_format(f, url, md, model, think):
+    """One Firecrawl AI format, answered from the page's markdown -> (response field, value, llm meta)."""
+    name, o = fmt_name(f), (f if isinstance(f, dict) else {})
+    head = f"Page URL: {url}\n\n"
+    if name == "summary":
+        v, m = BRIDGE.chat(model, llm.SYS_SUMMARY, head + "Summarise this page. Page content:", md, think=think)
+        return "summary", v, m
+    if name == "json":
+        schema = o.get("schema") if isinstance(o.get("schema"), dict) else None
+        task = str(o.get("prompt") or "Extract the page's main information as JSON.")
+        if schema:
+            task += "\n\nThe JSON must match this JSON Schema:\n" + json.dumps(schema)
+        v, m = BRIDGE.chat(model, llm.SYS_EXTRACT, head + task + "\n\nPage content:", md, schema=schema,
+                           want_json=True, think=think)
+        return "json", v, m
+    if name in ("question", "query"):
+        q = str(o.get("question") or o.get("prompt") or "").strip()
+        if not q:
+            raise llm.LLMError("llm_bad_request", f"format '{name}' needs a {'question' if name == 'question' else 'prompt'}")
+        v, m = BRIDGE.chat(model, llm.SYS_ANSWER, head + f"Question: {q}\n\nPage content:", md, think=think)
+        return "answer", v, m
+    q = str(o.get("query") or "").strip()
+    if not q:
+        raise llm.LLMError("llm_bad_request", "format 'highlights' needs a query")
+    v, m = BRIDGE.chat(model, llm.SYS_HIGHLIGHTS, head + f"Query: {q}\n\nPage content:", md, think=think)
+    return "highlights", v, m
+
+
+def apply_ai_formats(j, req, url, agent, warnings):
+    """Fill Firecrawl's fields (json, summary, answer, highlights) on a successful scrape. A failed format leaves the
+    rest of the scrape intact: it adds a warning, frontdoor.llm[].error and a top-level failureReason."""
+    d = j.setdefault("data", {})
+    md = d.get("markdown") or ""
+    results, reasons = [], []
+    for f in req["formats"]:
+        try:
+            field, v, m = ai_format(f, url, md, req["model"], req["think"])
+            d[field] = v
+            results.append({"format": fmt_name(f), **m})
+            record_llm(agent, fmt_name(f), m, True)
+        except llm.LLMError as e:
+            reasons.append(e.reason)
+            results.append({"format": fmt_name(f), "reason": e.reason, "error": e.message})
+            warnings.append(f"format '{fmt_name(f)}' failed: {e.message}")
+            record_llm(agent, fmt_name(f), e.meta, False, e.reason)
+    j.setdefault("frontdoor", {})["llm"] = results
+    if reasons:
+        j["failureReason"] = reasons[0]
+    elif not req["keep_markdown"]:
+        d.pop("markdown", None)
+
+
+def fetch_markdown(url, scrape_options, warnings, main_only=False):
+    """Scrape one page through the normal path (retries, cache, identities) -> (markdown or "", failureReason).
+    Extraction reads the whole page by default (see sanitize); classification only the main content."""
+    sb = {k: v for k, v in (scrape_options or {}).items() if k in EXTRACT_SCRAPE_KEYS}
+    sb.update(url=url, formats=["markdown"])
+    sb.setdefault("onlyMainContent", main_only)
+    sb = sanitize("/v2/scrape", sb, warnings)
+    sb.pop("_llm", None)
+    _http, j, meta = do_scrape(sb, {}, warnings)
+    reason = meta.get("reason") if "reason" in meta else j.get("failureReason")
+    md = ((j.get("data") or {}).get("markdown") or "") if j.get("success") else ""
+    return (md if reason is None else ""), (reason or (None if md else "other"))
+
+
+def run_extract(body, agent, warnings):
+    """Firecrawl's /v2/extract, answered locally: scrape up to 10 pages, one LLM call over all of them.
+    -> (http status, Firecrawl-shaped status response)"""
+    t0 = time.time()
+    urls = body.get("urls") or ([body["url"]] if body.get("url") else [])
+    if isinstance(urls, str):
+        urls = [urls]
+    prompt, schema = str(body.get("prompt") or "").strip(), body.get("schema")
+    schema = schema if isinstance(schema, dict) else None
+    if not isinstance(urls, list) or not urls or not (prompt or schema):
+        return 400, {"success": False, "status": "failed", "failureReason": "llm_bad_request",
+                     "error": "extract needs urls (1-10) and a prompt or a schema"}
+    if len(urls) > 10:
+        warnings.append(f"only the first 10 of {len(urls)} URLs are used")
+    clean = []
+    for u in [str(u) for u in urls][:10]:
+        if "*" in u:
+            u = u.split("*")[0].rstrip("/")
+            warnings.append(f"wildcards are not supported here; used {u} only (map or crawl the site first)")
+        if u and u not in clean:
+            clean.append(u)
+    for k in ("enableWebSearch", "allowExternalLinks"):
+        if body.get(k):
+            warnings.append(f"{k} is not supported here; only the given pages are read")
+    from concurrent.futures import ThreadPoolExecutor
+    so = body.get("scrapeOptions") if isinstance(body.get("scrapeOptions"), dict) else {}
+    with ThreadPoolExecutor(min(4, len(clean))) as ex:
+        pages = list(ex.map(lambda u: (u, *fetch_markdown(u, so, warnings)), clean))
+    sources = [{"url": u, "ok": bool(md), "failureReason": r} for u, md, r in pages]
+    got = [(u, md) for u, md, _r in pages if md]
+    fd = {"sources": sources, "warnings": warnings}
+    if not got:
+        return 200, {"success": False, "status": "failed", "error": "none of the pages could be read",
+                     "failureReason": next((r for _u, _m, r in pages if r), "other"), "frontdoor": fd}
+    text = "\n\n".join(llm.page_block(u, md) for u, md in got)
+    task = prompt or "Extract the information described by the schema."
+    if schema:
+        task += "\n\nThe JSON must match this JSON Schema:\n" + json.dumps(schema)
+    system = llm.SYS_EXTRACT + (("\n\n" + str(body["systemPrompt"])) if body.get("systemPrompt") else "")
+    try:
+        data, m = BRIDGE.chat(body.get("model"), system, task + "\n\nPages:", text, schema=schema, want_json=True,
+                              think=bool(body.get("think")))
+    except llm.LLMError as e:
+        record_llm(agent, "extract", e.meta, False, e.reason)
+        fd["llm"] = e.meta
+        return LLM_STATUS.get(e.reason, 502), {"success": False, "status": "failed", "error": e.message,
+                                                "failureReason": e.reason, "frontdoor": fd}
+    record_llm(agent, "extract", m, True)
+    fd["llm"] = m
+    fd["seconds"] = round(time.time() - t0, 1)
+    return 200, {"success": True, "status": "completed", "data": data, "frontdoor": fd,
+                 "expiresAt": datetime.fromtimestamp(time.time() + EXTRACT_TTL, timezone.utc).isoformat()}
+
+
+def start_extract(body, agent, warnings):
+    now = time.time()
+    for k in [k for k, v in list(EXTRACT_JOBS.items()) if now - v["created"] > EXTRACT_TTL]:
+        EXTRACT_JOBS.pop(k, None)
+    jid = str(__import__("uuid").uuid4())
+    EXTRACT_JOBS[jid] = {"created": now, "status": "processing", "result": None}
+
+    def work():
+        try:
+            st, res = run_extract(body, agent, warnings)
+        except Exception as e:  # noqa: BLE001
+            log(event="error", ep="/v2/extract", error=f"{type(e).__name__}: {e}"[:300])
+            st, res = 500, {"success": False, "status": "failed", "error": "front door internal error",
+                            "failureReason": "other"}
+        EXTRACT_JOBS[jid].update(status=res.get("status", "failed"), result=res)
+        record(agent, "/v2/extract", ",".join(sorted({domain_of(str(u)) for u in (body.get("urls") or [])}))[:200],
+               "ok" if res.get("success") else "failed", None if res.get("success") else res.get("failureReason"),
+               time.time() - now)
+
+    threading.Thread(target=work, daemon=True).start()
+    return {"success": True, "id": jid, "urlTrace": [], "frontdoor": {"warnings": warnings}}
+
+
+def extract_status(jid):
+    job = EXTRACT_JOBS.get(jid)
+    if not job:
+        return 404, {"success": False, "error": "extract job not found (jobs are kept for 24 hours, and not across "
+                                                 "a restart of the front door)"}
+    if job["result"] is None:
+        return 200, {"success": True, "status": "processing", "data": [],
+                     "expiresAt": datetime.fromtimestamp(job["created"] + EXTRACT_TTL, timezone.utc).isoformat()}
+    return 200, job["result"]
+
+
+def run_classify(body, agent, warnings):
+    """/v2/classify: questions about a page or a text, answered by a classification model with probabilities."""
+    t0 = time.time()
+    text = str(body.get("text") or "")
+    url = body.get("url")
+    try:
+        questions = llm.classify_questions(body.get("questions"))
+    except llm.LLMError as e:
+        return 400, {"success": False, "failureReason": e.reason, "error": e.message}
+    fd = {"warnings": warnings}
+    if not text and url:
+        so = body.get("scrapeOptions") if isinstance(body.get("scrapeOptions"), dict) else {}
+        text, reason = fetch_markdown(str(url), so, warnings, main_only=True)
+        if not text:
+            return 200, {"success": False, "failureReason": reason, "error": f"the page could not be read ({reason})",
+                         "frontdoor": fd}
+    if not text:
+        return 400, {"success": False, "failureReason": "llm_bad_request", "error": "classify needs url or text"}
+    try:
+        answers, m = BRIDGE.systemone(body.get("model"), text, questions)
+    except llm.LLMError as e:
+        record_llm(agent, "classify", e.meta, False, e.reason)
+        return LLM_STATUS.get(e.reason, 502), {"success": False, "failureReason": e.reason, "error": e.message,
+                                                "frontdoor": {**fd, "llm": e.meta}}
+    record_llm(agent, "classify", m, True)
+    fd.update(llm=m, seconds=round(time.time() - t0, 1))
+    return 200, {"success": True, "data": {"answers": llm.classify_answers(answers)}, "frontdoor": fd}
+
+
+def models_reply():
+    return {"success": True, "data": BRIDGE.info(), "auto": BRIDGE.auto,
+            "configured": BRIDGE.enabled, "error": BRIDGE.error}
 
 
 # ------------------------------------------------------------------ search (Google and Bing via the stealth browser)
@@ -1264,7 +1497,22 @@ def stats(days=30):
     out.sort(key=lambda a: (a["day"], a["agent"]), reverse=True)
     tot = {"requests": sum(a["requests"] for a in out), "ok": sum(a["ok"] for a in out),
            "cache_hits": sum(a["cache_hits"] for a in out), "credits_saved": round(sum(a["credits_saved"] for a in out), 1)}
-    return {"days": days, "totals": tot, "by_day_agent": out, "google_session": google_session_info(), "paid": paid_info()}
+    return {"days": days, "totals": tot, "by_day_agent": out, "google_session": google_session_info(), "paid": paid_info(),
+            "llm": {"models": BRIDGE.info(), "auto": BRIDGE.auto, "usage": llm_usage(days)}}
+
+
+def llm_usage(days=30):
+    since = datetime.now(timezone.utc).timestamp() - days * 86400
+    out = {}
+    for model, ok, secs, fell in db("SELECT model, ok, secs, fell_back FROM llm_calls WHERE ts>=?", (since,)):
+        u = out.setdefault(model or "(none answered)", {"calls": 0, "ok": 0, "secs": [], "fallbacks": 0})
+        u["calls"] += 1; u["ok"] += ok; u["fallbacks"] += fell
+        if ok:
+            u["secs"].append(secs)
+    for u in out.values():
+        s = u.pop("secs")
+        u["median_secs"] = round(statistics.median(s), 2) if s else None
+    return out
 
 
 def google_session_info():
@@ -1292,6 +1540,19 @@ def status_html():
         f"<td>{a['cache_hits']}</td><td>{a['median_secs']}</td><td>{a['credits_saved']}</td>"
         f"<td>{html.escape(', '.join(f'{k} {v}' for k, v in sorted(a['reasons'].items(), key=lambda x: -x[1])))}</td></tr>"
         for a in s["by_day_agent"])
+    llm_s = s["llm"]
+    mrows = "".join(
+        f"<tr><td>{html.escape(x['name'])}{' (auto)' if x['auto'] else ''}</td><td>{html.escape(x['kind'])}</td>"
+        f"<td>{'up' if x['up'] else 'DOWN'}</td><td>{html.escape(str(x['served'] or ''))}</td>"
+        f"<td>{x['context'] or ''}</td><td>{html.escape(str(x['checked'] or ''))}</td>"
+        f"<td>{html.escape('' if x['up'] else str(x['error'] or ''))}</td></tr>" for x in llm_s["models"])
+    urows = "".join(f"<tr><td>{html.escape(k)}</td><td>{u['calls']}</td><td>{u['ok']}</td><td>{u['median_secs']}</td>"
+                    f"<td>{u['fallbacks']}</td></tr>" for k, u in sorted(llm_s["usage"].items()))
+    models_html = (f"<h2>Language models</h2><table><tr><th>Model</th><th>Kind</th><th>State</th><th>Serving</th>"
+                   f"<th>Context</th><th>Checked</th><th>Error</th></tr>{mrows}</table>"
+                   f"<p>Calls in the last {s['days']} days:</p><table><tr><th>Model</th><th>Calls</th><th>OK</th>"
+                   f"<th>Median s</th><th>Fallbacks</th></tr>{urows}</table>") if llm_s["models"] else \
+        "<p>Language models: none configured (config/models.json).</p>"
     paid = "".join(f"<li>{html.escape(e)}: {p['searches']} searches, ${p['usd']:.2f} of ${p['cap_usd']:.2f} "
                    f"this month ({html.escape(p['month'])}), {html.escape(p['state'])}</li>" for e, p in s["paid"].items())
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Firecrawl self-host status</title>
@@ -1300,18 +1561,19 @@ td,th{{border:1px solid #ccc;padding:4px 8px;text-align:left}}th{{background:#f3
 <h1>Firecrawl self-host status</h1>
 {gline}
 <p>Paid search engines (list prices; free allowances not subtracted):</p><ul>{paid}</ul>
+{models_html}
 <p>Last {s['days']} days: {t['requests']} requests, {t['ok']} ok, {t['cache_hits']} cache hits,
 about {t['credits_saved']} cloud credits saved.</p>
-<table><tr><th>Day (UTC)</th><th>Agent</th><th>Requests</th><th>OK</th><th>Cache hits</th><th>Median s</th>
+<h2>Requests</h2><table><tr><th>Day (UTC)</th><th>Agent</th><th>Requests</th><th>OK</th><th>Cache hits</th><th>Median s</th>
 <th>Credits saved</th><th>Failure reasons</th></tr>{rows}</table></body></html>"""
 
 
 # ------------------------------------------------------------------ MCP proxy helpers
 _mcp_clients = {}  # X-Agent -> MCP clientInfo.name (stateless MCP loses it after the handshake)
-# The MCP server rejects scrape arguments it does not know, so identity/userAgent are taken off the call here and put
+# The MCP server rejects scrape arguments it does not know, so identity/userAgent/model/think are taken off the call here and put
 # back when that agent's scrape of the same URL reaches /v2/scrape (with the agent's own fc-mcp token).
 _mcp_pending = {}  # (label, url) -> (expires, {"identity": ..., "userAgent": ...})
-MCP_SCRAPE_EXTRA = ("identity", "userAgent")
+MCP_SCRAPE_EXTRA = ("identity", "userAgent", "model", "think")
 
 
 def mcp_take_identity(label, url):
@@ -1351,6 +1613,24 @@ def rpc_messages(raw):
     return m if isinstance(m, list) else [m] if isinstance(m, dict) else []
 
 
+AI_INSTRUCTIONS = """- AI features use this server's own language models, free: firecrawl_scrape with the summary format;
+  firecrawl_extract (JSON from 1-10 pages, given a prompt and/or a JSON schema); @CLASSIFY@firecrawl_models (which models
+  are up now). Choose a model with model: @GUIDE@. model "auto" (the default) uses the first available model and falls
+  back to the next if one is down; frontdoor.llm.model says which answered. think: true lets the model reason first:
+  slower, for hard questions only.
+"""
+NO_AI_INSTRUCTIONS = """- AI formats (json, summary, question, highlights) and extract are not available: no language model is configured.
+"""
+
+
+def ai_instructions():
+    if not BRIDGE.chat_enabled():
+        return NO_AI_INSTRUCTIONS
+    cls = ("firecrawl_classify (choice, yes_no and score questions about a page or text, answered with "
+           "probabilities); ") if BRIDGE.classify_enabled() else ""
+    return AI_INSTRUCTIONS.replace("@CLASSIFY@", cls).replace("@GUIDE@", BRIDGE.guide() or "auto")
+
+
 def local_instructions():
     free = list(FREE_ENGINES)
     paid = [e for e in PAID_ENGINES if e in PAID_KEYS]
@@ -1358,7 +1638,54 @@ def local_instructions():
                 .replace("@PAIDFIRST@", paid[0]) if paid else "")
     return (LOCAL_INSTRUCTIONS.replace("@FREE@", " and ".join(e.capitalize() for e in free) or "no free engines")
             .replace("@FIRST@", free[0] if free else "bing").replace("@LANG@", FC_LANG)
-            .replace("@IPC@", IP_COUNTRY).replace("@PAID@", paid_txt))
+            .replace("@IPC@", IP_COUNTRY).replace("@PAID@", paid_txt).replace("@AI@", ai_instructions()))
+
+
+THINK_PROP = {"type": "boolean", "description": "Let the model reason before answering: slower; for hard questions."}
+
+
+def model_prop(kind):
+    names = [x["name"] for x in BRIDGE.info() if x["kind"] == kind]
+    desc = ("Which of this server's models to use; default auto. " + BRIDGE.guide()) if kind == "chat" else \
+        "Which classification model to use; default auto."
+    return {"type": "string", "enum": ["auto"] + names, "description": desc}
+
+
+def ai_tools():
+    """MCP tools the front door answers itself (the official MCP server has no local extract or classify)."""
+    if not BRIDGE.enabled:
+        return []
+    tools = [{"name": "firecrawl_models", "description": "Lists this server's language models, which are up right "
+              "now, what each is good for and which is the default.", "inputSchema": {"type": "object",
+              "properties": {}}}]
+    if BRIDGE.chat_enabled():
+        tools.append({"name": "firecrawl_extract", "description": (
+            "Extracts structured data (JSON) from 1-10 web pages with this server's own language model, free. Give a "
+            "prompt (what to extract) and/or a JSON schema (the shape). The pages are scraped through the normal path "
+            "(cache, retries); frontdoor.sources shows each page's outcome and frontdoor.llm which model answered. For "
+            "one page's summary use firecrawl_scrape with formats ['summary']. Models: " + BRIDGE.guide()),
+            "inputSchema": {"type": "object", "required": ["urls"], "properties": {
+                "urls": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 10,
+                         "description": "Pages to read (no wildcards)."},
+                "prompt": {"type": "string", "description": "What to extract."},
+                "schema": {"type": "object", "description": "JSON Schema for the result."},
+                "systemPrompt": {"type": "string", "description": "Extra instructions for the model."},
+                "model": model_prop("chat"), "think": THINK_PROP}}})
+    if BRIDGE.classify_enabled():
+        tools.append({"name": "firecrawl_classify", "description": (
+            "Answers classification questions about a web page or a text with this server's classification model, "
+            "free and fast (under a second), with probabilities. Ask several questions in one call. Types: choice "
+            "(pick one option; options as a list, or an object of option: description), yes_no (returns the "
+            "probability of yes) and score (options are levels, lowest first). Give url or text."),
+            "inputSchema": {"type": "object", "required": ["questions"], "properties": {
+                "url": {"type": "string", "description": "A page to read."},
+                "text": {"type": "string", "description": "Text to classify, instead of a page."},
+                "questions": {"type": "object", "description": "{id: {type: 'choice'|'yes_no'|'score', instructions, "
+                              "options}}, e.g. {\"topic\": {\"type\": \"choice\", \"options\": [\"news\", "
+                              "\"shop\", \"blog\"]}, \"local\": {\"type\": \"yes_no\", \"instructions\": "
+                              "\"Is this a local business?\"}}"},
+                "model": model_prop("systemone")}}})
+    return tools
 
 
 def rewrite_rpc(obj, kind):
@@ -1368,7 +1695,7 @@ def rewrite_rpc(obj, kind):
     if kind == "initialize":
         res["instructions"] = (res.get("instructions") or "") + local_instructions()
     elif kind == "tools/list" and isinstance(res.get("tools"), list):
-        res["tools"] = [t for t in res["tools"] if t.get("name") in LOCAL_TOOLS]
+        res["tools"] = [t for t in res["tools"] if t.get("name") in LOCAL_TOOLS] + ai_tools()
         for t in res["tools"]:
             if t.get("name") == "firecrawl_scrape":
                 props = (t.setdefault("inputSchema", {}).setdefault("properties", {}))
@@ -1377,12 +1704,18 @@ def rewrite_rpc(obj, kind):
                                                     "linux-firefox, mobile (phone Firefox), iphone, pixel, or the "
                                                     "crawlers googlebot, googlebot-mobile, bingbot."}
                 props["userAgent"] = {"type": "string", "description": "A free-form User-Agent (prefer identity)."}
+                if BRIDGE.chat_enabled():
+                    props["model"] = model_prop("chat")
+                    props["think"] = THINK_PROP
                 t["description"] = ("Self-hosted extras: identity (windows-firefox, mac-firefox, linux-firefox, mobile, "
                                     "iphone, pixel, googlebot, googlebot-mobile, bingbot), userAgent (free-form), mobile "
                                     "and location {country, languages} (sets the browser's language, region and time "
                                     f"zone). The server's IP is in {IP_COUNTRY}, so sites that pick content by IP still "
                                     f"show the version for {IP_COUNTRY}; crawler identities are often refused because "
-                                    "the IP is not Google's or Microsoft's.\n\n" + (t.get("description") or ""))
+                                    "the IP is not Google's or Microsoft's."
+                                    + (" AI: formats ['summary'] summarises the page with this server's own model "
+                                       "(choose with model; think for hard pages); for JSON use firecrawl_extract."
+                                       if BRIDGE.chat_enabled() else "") + "\n\n" + (t.get("description") or ""))
             if t.get("name") == "firecrawl_search":
                 props = (t.setdefault("inputSchema", {}).setdefault("properties", {}))
                 props["depth"] = {"type": "integer", "minimum": 1, "maximum": 3,
@@ -1463,6 +1796,33 @@ class Handler(BaseHTTPRequestHandler):
         res = {"content": [{"type": "text", "text": json.dumps(payload, indent=1)}], "isError": not ok}
         return self.send_json(200, {"jsonrpc": "2.0", "id": m.get("id"), "result": res})
 
+    def mcp_ai(self, m, name, xagent, client):
+        """Answer the AI tools ourselves: firecrawl_extract, firecrawl_classify, firecrawl_models."""
+        t0 = time.time()
+        args = dict((m.get("params") or {}).get("arguments") or {})
+        via = _mcp_clients.get(xagent)
+        label = f"{client}/{xagent}" + (f"-via-{via}" if via else "")
+        warnings = []
+        if name == "firecrawl_models":
+            payload = models_reply()
+        elif name == "firecrawl_extract":
+            if not BRIDGE.chat_enabled():
+                payload = {"success": False, "error": "no language model is configured on this server"}
+            else:
+                _st, payload = run_extract(args, label, warnings)
+        else:
+            if not BRIDGE.classify_enabled():
+                payload = {"success": False, "error": "no classification model is configured on this server"}
+            else:
+                _st, payload = run_classify(args, label, warnings)
+        ok = bool(payload.get("success"))
+        if name != "firecrawl_models":
+            record(label, f"/v2/{name.split('_', 1)[1]} (mcp)", "", "ok" if ok else "failed",
+                   None if ok else payload.get("failureReason"), time.time() - t0)
+        res = {"content": [{"type": "text", "text": json.dumps(payload, indent=1, ensure_ascii=False)}],
+               "isError": not ok}
+        return self.send_json(200, {"jsonrpc": "2.0", "id": m.get("id"), "result": res})
+
     def handle_mcp(self, method):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
@@ -1482,6 +1842,8 @@ class Handler(BaseHTTPRequestHandler):
                 name = (m.get("params") or {}).get("name")
                 if name == "firecrawl_search" and len(msgs) == 1:
                     return self.mcp_search(m, xagent, client)
+                if name in AI_TOOLS and BRIDGE.enabled and len(msgs) == 1:
+                    return self.mcp_ai(m, name, xagent, client)
                 args = (m.get("params") or {}).get("arguments")
                 if name == "firecrawl_scrape" and isinstance(args, dict):
                     extra = {k: args.pop(k) for k in MCP_SCRAPE_EXTRA if k in args}
@@ -1568,6 +1930,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(401, {"success": False, "error": "unknown token"})
         if path == "/stats":
             return self.send_json(200, stats())
+        if path == "/v2/models":
+            return self.send_json(200, models_reply())
+        m = re.match(r"^/v2/extract/([0-9a-f-]{36})$", path)
+        if m:
+            return self.send_json(*extract_status(m.group(1)))
         if path == "/status":
             raw = status_html().encode()
             self.send_response(200)
@@ -1611,8 +1978,14 @@ class Handler(BaseHTTPRequestHandler):
                         body["identity"] = extra["identity"]
                     if extra and extra.get("userAgent"):
                         body["headers"] = {**(body.get("headers") or {}), "User-Agent": str(extra["userAgent"])}
+                    for k in ("model", "think"):
+                        if extra and extra.get(k) is not None:
+                            body[k] = extra[k]
                 body = sanitize(path, body, warnings)
+                llm_req = body.pop("_llm", None)
                 http, j, meta = do_scrape(body, hdrs, warnings)
+                if llm_req and j.get("success") and not j.get("failureReason"):
+                    apply_ai_formats(j, llm_req, body.get("url"), self.agent(), warnings)
                 reason = meta.get("reason") if "reason" in meta else j.get("failureReason")
                 ok = reason is None and j.get("success")
                 extra = {"X-Frontdoor-Cache": "HIT" if meta.get("cached") else "MISS"}
@@ -1633,6 +2006,19 @@ class Handler(BaseHTTPRequestHandler):
                 log(agent=self.agent(), ep=path, language=meta.get("language"), depth=meta.get("depth"),
                     results=len(((j.get("data") or {}).get("web") or [])), counts=meta.get("counts"),
                     engines=meta.get("engines"), cached=meta.get("cached"), secs=round(time.time() - t0, 1))
+                self.send_json(http, j)
+            elif path == "/v2/extract":
+                if not BRIDGE.chat_enabled():
+                    return self.send_json(503, {"success": False, "failureReason": "llm_unavailable",
+                                                "error": "extract needs a language model; none is configured here"})
+                self.send_json(200, start_extract(body, self.agent(), warnings))
+            elif path == "/v2/classify":
+                if not BRIDGE.classify_enabled():
+                    return self.send_json(503, {"success": False, "failureReason": "llm_unavailable",
+                                                "error": "classify needs a classification model; none is configured"})
+                http, j = run_classify(body, self.agent(), warnings)
+                record(self.agent(), path, domain_of(str(body.get("url") or "")), "ok" if j.get("success") else "failed",
+                       None if j.get("success") else j.get("failureReason"), time.time() - t0)
                 self.send_json(http, j)
             elif path == "/v2/map":
                 body = sanitize(path, body, warnings)
@@ -1666,12 +2052,16 @@ class Handler(BaseHTTPRequestHandler):
 def prune_loop():
     while True:
         db("DELETE FROM requests WHERE ts < ?", (time.time() - 90 * 86400,))
+        db("DELETE FROM llm_calls WHERE ts < ?", (time.time() - 90 * 86400,))
         time.sleep(86400)
 
 
 if __name__ == "__main__":
     threading.Thread(target=prune_loop, daemon=True).start()
+    BRIDGE.start()
+    if BRIDGE.error:
+        log(event="models_config_error", error=BRIDGE.error)
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
-    log(event="starting", port=PORT, api=API)
+    log(event="starting", port=PORT, api=API, models=list(BRIDGE.models))
     srv.serve_forever()

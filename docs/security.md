@@ -53,6 +53,11 @@ hostile, and keeps the browser away from everything except the public internet.
    every machine on your tailnet.
 5. Published ports accept new connections from `FC_LAN_CIDR` only.
 
+**The one exception (step 4a):** if you configure language models on private or tailnet addresses, the front door,
+and only the front door, may connect to each model's `host:port`. It is identified by its fixed address,
+`FC_FRONTDOOR_IP`. The browsers and the API stay blocked, and so do the other ports on those machines
+([llm.md](llm.md)).
+
 The stealth browser also refuses private addresses itself, and the front door refuses to scrape them
 (`failureReason: blocked_target`). The smoke test checks all of this from inside the containers. Add your own
 sensitive addresses to `FC_BLOCK_TEST_TARGETS` to have them checked too.

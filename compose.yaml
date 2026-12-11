@@ -187,6 +187,8 @@ services:
     volumes:
       - frontdoor-data:/data
       - ./secrets/search_keys.env:/secrets/search_keys.env:ro
+      - ./secrets/llm_keys.env:/secrets/llm_keys.env:ro
+      - ./config:/config:ro  # models.json: the language models (docs/llm.md)
     depends_on:
       api: { condition: service_started }
     healthcheck:
@@ -194,7 +196,10 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-    networks: [llm]
+    networks:
+      llm:
+        # fixed, so the egress firewall can let only the front door reach the language models
+        ipv4_address: ${FC_FRONTDOOR_IP:-172.30.2.10}
     logging: *logging
 
   firecrawl-mcp:
@@ -262,6 +267,7 @@ networks:
     ipam:
       config:
         - subnet: ${FC_LLM_SUBNET:-172.30.2.0/24}
+          ip_range: ${FC_LLM_DYNAMIC_RANGE:-172.30.2.128/25}  # other containers' addresses; FC_FRONTDOOR_IP sits outside it
 
 volumes:
   pgdata:

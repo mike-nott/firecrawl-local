@@ -7,6 +7,7 @@
 #   fcl key add <client> | key list | key revoke <client>
 #   fcl google-signin                          sign a Google account in for search (VNC, one-time password)
 #   fcl firewall                               re-apply the egress firewall
+#   fcl models                                 reload config/models.json (firewall exception and front door)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -77,7 +78,7 @@ status() {
 
 cmd=${1:-help}; shift || true
 case "$cmd" in
-  up) dc up -d "$@" ;;
+  up) dc up -d "$@" && "$ROOT/bin/egress-firewall.sh" >/dev/null ;;
   down) dc down "$@" ;;
   restart) dc restart "$@" ;;
   ps) dc ps "$@" ;;
@@ -96,5 +97,8 @@ case "$cmd" in
     esac ;;
   google-signin) google_signin ;;
   firewall) "$ROOT/bin/egress-firewall.sh" ;;
-  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; [ "$cmd" = help ] || exit 2 ;;
+  models)
+    "$ROOT/bin/egress-firewall.sh" | grep -E "model|applied" || true
+    dc restart frontdoor >/dev/null && echo "front door restarted; model state in a few seconds: /v2/models or /status" ;;
+  *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; [ "$cmd" = help ] || exit 2 ;;
 esac

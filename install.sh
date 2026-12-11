@@ -116,13 +116,19 @@ docker compose version
 
 # ------------------------------------------------------------------ files
 step "files in $DEST"
-install -d -m 0750 "$DEST" "$DEST/config"
-(cd "$SRC" && tar cf - compose.yaml bin frontdoor stealth-browser gateway host config/firecrawl.env.example) | (cd "$DEST" && tar xf - --no-same-owner)
+install -d -m 0750 "$DEST"
+install -d -m 0755 "$DEST/config"  # mounted read-only into the front door (models.json); holds no secrets
+(cd "$SRC" && tar cf - compose.yaml bin frontdoor stealth-browser gateway host config/*.example) | (cd "$DEST" && tar xf - --no-same-owner)
 chmod 755 "$DEST"/bin/*
 # the helper was called fc before (a name bash keeps for a builtin): remove the old copy and link
 rm -f "$DEST/bin/fc" "$DEST/bin/google-signin.sh"
 [ "$(readlink /usr/local/bin/fc 2>/dev/null)" = "$DEST/bin/fc" ] && rm -f /usr/local/bin/fc
 [ "$CONF_IN" = "$DEST/config/firecrawl.env" ] || install -m 0640 "$CONF_IN" "$DEST/config/firecrawl.env"
+if [ -f "$SRC/config/models.json" ]; then
+  python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$SRC/config/models.json" || die "config/models.json is not valid JSON"
+  install -m 0644 "$SRC/config/models.json" "$DEST/config/models.json"
+  echo "  language models: $(python3 -I -c 'import json,sys; print(", ".join(json.load(open(sys.argv[1])).get("models") or {}) or "none")' "$DEST/config/models.json")"
+fi
 if [ ! -d "$DEST/src/.git" ]; then
   git clone -q --depth 1 --branch "$FIRECRAWL_TAG" "$FIRECRAWL_REPO" "$DEST/src"
 elif ! git -C "$DEST/src" tag --points-at HEAD | grep -qx "$FIRECRAWL_TAG"; then
@@ -143,8 +149,9 @@ if [ ! -f "$DEST/secrets/search_keys.env" ]; then
   printf '# Paid search engines: put a key after = to enable one (docs/search.md), then: sudo fcl restart frontdoor\nPARALLEL_SEARCH_API_KEY=\nEXA_API_KEY=\nTAVILY_API_KEY=\n' \
     > "$DEST/secrets/search_keys.env"
 fi
-chown root:10002 "$DEST/secrets/search_keys.env"  # readable by the front door's user (uid/gid 10002) only
-chmod 640 "$DEST/secrets/search_keys.env"
+[ -f "$DEST/secrets/llm_keys.env" ] || printf '# API keys for language models that need one (models.json "api_key_env" names the variable)\n' > "$DEST/secrets/llm_keys.env"
+chown root:10002 "$DEST/secrets/search_keys.env" "$DEST/secrets/llm_keys.env"  # readable by the front door's user (uid/gid 10002) only
+chmod 640 "$DEST/secrets/search_keys.env" "$DEST/secrets/llm_keys.env"
 T="$DEST/tls"
 if [ ! -f "$T/ca.key" ]; then
   openssl ecparam -name prime256v1 -genkey -noout -out "$T/ca.key"

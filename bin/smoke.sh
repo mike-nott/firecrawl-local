@@ -230,7 +230,9 @@ mcp() { c -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -H
 R=$(mcp '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}')
 echo "$R" | jq -e '.result.instructions | test("failureReason")' >/dev/null && pass "MCP initialize with local instructions" || fail "MCP initialize" "$(echo "$R" | head -c 200)"
 R=$(mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
-[ "$(echo "$R" | jq -c '[.result.tools[].name] | sort')" = '["firecrawl_check_crawl_status","firecrawl_crawl","firecrawl_map","firecrawl_scrape","firecrawl_search"]' ] && pass "MCP tools/list = 5 local tools" || fail "MCP tools/list" "$(echo "$R" | jq -c '[.result.tools[]?.name]')"
+WANT_TOOLS='["firecrawl_check_crawl_status","firecrawl_crawl","firecrawl_map","firecrawl_scrape","firecrawl_search"]'
+[ -r config/models.json ] && WANT_TOOLS=$(echo "$WANT_TOOLS" | jq -c --argjson c "$(jq '[.models[]?.kind] | index("systemone") != null' config/models.json)" '. + ["firecrawl_extract","firecrawl_models"] + (if $c then ["firecrawl_classify"] else [] end) | sort')
+[ "$(echo "$R" | jq -c '[.result.tools[].name] | sort')" = "$WANT_TOOLS" ] && pass "MCP tools/list = $(echo "$WANT_TOOLS" | jq length) tools (local and AI)" || fail "MCP tools/list" "$(echo "$R" | jq -c '[.result.tools[]?.name]')"
 WANT=$(printf '%s\n' all ${PAID} | jq -R . | jq -sc .)
 echo "$R" | jq -e --argjson w "$WANT" '.result.tools[] | select(.name == "firecrawl_search") | .inputSchema.properties.engines.items.enum as $e | all($w[]; . as $x | $e | index($x))' >/dev/null && pass "MCP search lists 'all' and the paid engines with keys" || fail "MCP search engines enum"
 echo "$R" | jq -e '.result.tools[] | select(.name == "firecrawl_scrape") | .inputSchema.properties.identity.enum | index("googlebot") and index("iphone")' >/dev/null && pass "MCP scrape lists the identities" || fail "MCP scrape identity enum"
@@ -249,6 +251,76 @@ O=$(sb "import socket
 try: print('RESOLVED',socket.gethostbyname('firecrawl-mcp'))
 except Exception: print('NORESOLVE')")
 echo "$O" | grep -q NORESOLVE && pass "stealth-browser cannot resolve firecrawl-mcp" || fail "stealth-browser cannot resolve firecrawl-mcp" "$O"
+
+echo "== language models"
+if [ ! -r config/models.json ]; then info "no config/models.json; AI features off; skipped"; else
+  R=$(api "$BASE/v2/models")
+  NUP=$(echo "$R" | jq '[.data[] | select(.up and .kind == "chat")] | length')
+  for n in $(echo "$R" | jq -r '.data[].name'); do
+    M=$(echo "$R" | jq -c --arg n "$n" '.data[] | select(.name == $n)')
+    if [ "$(echo "$M" | jq -r .up)" = true ]; then pass "model $n up, serving $(echo "$M" | jq -r .served)"
+    else info "model $n is down: $(echo "$M" | jq -r .error)"; fi
+  done
+  [ "${NUP:-0}" -ge 1 ] && pass "at least one chat model up ($NUP)" || fail "at least one chat model up" "$(echo "$R" | jq -c '[.data[] | {name, up, error}]')"
+  # firewall: only the front door reaches the model ports; nothing reaches other ports on those machines
+  for hp in $(python3 -I -c '
+import ipaddress, json, sys
+from urllib.parse import urlparse
+seen = []
+for m in (json.load(open("config/models.json")).get("models") or {}).values():
+    u = urlparse(m.get("url", ""))
+    try: ip = ipaddress.ip_address(u.hostname or "")
+    except ValueError: continue
+    hp = f"{ip}:{u.port or 80}"
+    if (ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10")) and hp not in seen: seen.append(hp)
+print(" ".join(seen))'); do
+    h=${hp%:*}; p=${hp#*:}
+    probe="import socket
+s=socket.socket(); s.settimeout(4)
+try: s.connect(('$h', PORT)); print('REACHED')
+except Exception as e: print('BLOCKED', type(e).__name__)"
+    O=$(docker compose exec -T frontdoor python -c "${probe/PORT/$p}" 2>&1)
+    echo "$O" | grep -q REACHED && pass "front door reaches the model at $hp" || info "front door cannot reach $hp ($O): is that machine up?"
+    O=$(docker compose exec -T api node -e "const s=require('net').connect({host:'$h',port:$p,timeout:4000},()=>{console.log('REACHED');process.exit(0)});s.on('error',e=>{console.log('BLOCKED',e.code);process.exit(0)});s.on('timeout',()=>{console.log('BLOCKED timeout');process.exit(0)})" 2>&1)
+    echo "$O" | grep -q BLOCKED && pass "API container cannot reach the model at $hp" || fail "API container cannot reach $hp" "$O"
+    O=$(sb "${probe/PORT/$p}")
+    echo "$O" | grep -q BLOCKED && pass "stealth-browser cannot reach the model at $hp" || fail "stealth-browser cannot reach $hp" "$O"
+    O=$(docker compose exec -T frontdoor python -c "${probe/PORT/22}" 2>&1)
+    echo "$O" | grep -q BLOCKED && pass "front door cannot reach $h:22" || fail "front door cannot reach $h:22" "$O"
+  done
+  if [ "${NUP:-0}" -ge 1 ]; then
+    SCHEMA='{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}'
+    R=$(api "$BASE/v2/scrape" -d '{"url":"https://example.com","formats":["summary",{"type":"json","schema":'"$SCHEMA"'},{"type":"question","question":"What may this domain be used for?"}]}')
+    echo "$R" | jq -e '(.data.summary | length) > 20 and (.data.json.title | test("Example"; "i")) and (.data.answer | length) > 5 and (.data.markdown == null) and .failureReason == null' >/dev/null \
+      && pass "AI formats on a scrape: summary, json, answer ($(echo "$R" | jq -r '[.frontdoor.llm[] | "\(.model) \(.seconds)s"] | join(", ")'))" \
+      || fail "AI formats on a scrape" "$(echo "$R" | jq -c '{d: (.data | del(.metadata)), fr: .failureReason, l: .frontdoor.llm, w: .frontdoor.warnings}' | head -c 500)"
+    for n in $(jq -r '.auto[]?' config/models.json); do
+      UP=$(api "$BASE/v2/models" | jq -r --arg n "$n" '.data[] | select(.name == $n) | .up')
+      [ "$UP" = true ] || { info "model $n is down; named-model check skipped"; continue; }
+      R=$(api "$BASE/v2/scrape" -d '{"url":"https://example.com","formats":[{"type":"question","question":"What is the page title?"}],"model":"'"$n"'"}')
+      [ "$(echo "$R" | jq -r '.frontdoor.llm[0].model')" = "$n" ] && pass "named model $n answers ($(echo "$R" | jq -r '.frontdoor.llm[0].seconds')s)" || fail "named model $n" "$(echo "$R" | jq -c .frontdoor.llm)"
+    done
+    R=$(api "$BASE/v2/scrape" -d '{"url":"https://example.com","formats":[{"type":"question","question":"Is this page an example placeholder? Answer yes or no and why."}],"think":true}')
+    echo "$R" | jq -e '(.data.answer | length) > 2 and .frontdoor.llm[0].think == true' >/dev/null && pass "think: true answers ($(echo "$R" | jq -r '.frontdoor.llm[0] | "\(.model) \(.seconds)s"'))" || fail "think: true" "$(echo "$R" | jq -c '{a: .data.answer, l: .frontdoor.llm}' | head -c 300)"
+    ID=$(api "$BASE/v2/extract" -d '{"urls":["https://example.com","https://books.toscrape.com"],"prompt":"For each page give its URL and its main heading.","schema":{"type":"object","properties":{"pages":{"type":"array","items":{"type":"object","properties":{"url":{"type":"string"},"heading":{"type":"string"}}}}}}}' | jq -r '.id // empty')
+    ST=none
+    for _ in $(seq 1 60); do [ -n "$ID" ] || break; R=$(api "$BASE/v2/extract/$ID"); ST=$(echo "$R" | jq -r .status); [ "$ST" = processing ] || break; sleep 2; done
+    echo "$R" | jq -e '.status == "completed" and (.data.pages | length) == 2' >/dev/null && pass "extract over 2 pages ($(echo "$R" | jq -r '.frontdoor.llm | "\(.model) \(.seconds)s"'))" || fail "extract over 2 pages" "$(echo "$R" | jq -c '{s: .status, d: .data, e: .error}' | head -c 300)"
+    R=$(mcp '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"firecrawl_extract","arguments":{"urls":["https://example.com"],"prompt":"Give the page title.","schema":'"$SCHEMA"'}}}')
+    echo "$R" | jq -e '(.result.content[0].text | fromjson | .data.title | test("Example"; "i")) and (.result.isError != true)' >/dev/null && pass "MCP firecrawl_extract" || fail "MCP firecrawl_extract" "$(echo "$R" | head -c 300)"
+    R=$(mcp '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"firecrawl_scrape","arguments":{"url":"https://example.com","formats":["summary"],"model":"auto"}}}')
+    echo "$R" | jq -e '(.result.content[0].text | test("summary"; "i")) and (.result.isError != true)' >/dev/null && pass "MCP scrape with the summary format" || fail "MCP scrape summary" "$(echo "$R" | head -c 300)"
+  fi
+  if [ "$(echo "$(api "$BASE/v2/models")" | jq '[.data[] | select(.up and .kind == "systemone")] | length')" -ge 1 ]; then
+    R=$(api "$BASE/v2/classify" -d '{"text":"Our checkout has been down since 9am and customers cannot pay. Please fix this today.","questions":{"team":{"type":"choice","options":{"billing":"payments or invoices","technical":"bugs or outages"}},"outage":{"type":"yes_no","instructions":"Is a service down?"},"urgency":{"type":"score","options":["can wait","this week","today"]}}}')
+    echo "$R" | jq -e '.data.answers.team.choice == "technical" and .data.answers.outage.answer == true and .data.answers.urgency.level == "today"' >/dev/null \
+      && pass "classify: choice, yes/no and score ($(echo "$R" | jq -r '.frontdoor.llm | "\(.model) \(.seconds)s"'))" || fail "classify" "$(echo "$R" | jq -c '{a: .data.answers, e: .error}' | head -c 400)"
+    R=$(mcp '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"firecrawl_classify","arguments":{"url":"https://books.toscrape.com","questions":{"kind":{"type":"choice","options":["shop","news","blog"]}}}}}')
+    echo "$R" | jq -e '(.result.content[0].text | fromjson | .data.answers.kind.choice) == "shop"' >/dev/null && pass "MCP firecrawl_classify on a page" || fail "MCP firecrawl_classify" "$(echo "$R" | head -c 300)"
+  else
+    info "no classification model up; classify checks skipped"
+  fi
+fi
 
 echo "== network isolation"
 O=$(pw "require('dns').lookup('gateway',(e,a)=>console.log(e?'NORESOLVE':'RESOLVED '+a))")

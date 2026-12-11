@@ -89,6 +89,24 @@ hand.
 
 They are opt-in per request and capped monthly. Their own marketing pages are filtered out of their results.
 
+## The LLM bridge
+
+**What it does:** Firecrawl's AI features call an LLM from inside the API. Here, the front door answers them instead,
+using models listed in `config/models.json`:
+- the AI formats on a scrape;
+- `/v2/extract`;
+- `/v2/classify`, which is new.
+
+**Why the front door does this:**
+- **One place decides which model answers.** Each request can choose a model, and models are discovered live, so a
+  machine that is off or serving something else is skipped, and a fallback answers.
+- **The firewall can be exact.** Only the front door, at its fixed address, may reach the model ports.
+
+**What we measured on 10 real pages:**
+- **Reading the whole page matters.** Contact details were missing in nearly every main-content answer, and present
+  with the whole page, so extraction reads the whole page by default.
+- **Thinking off is the right default.** Both test models returned correct JSON in well under a second.
+
 ## MCP
 
 The official `firecrawl-mcp` server runs unmodified, on the internal network, with no key of its own. The front door

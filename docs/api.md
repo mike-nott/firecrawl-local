@@ -25,6 +25,7 @@ A failed scrape always has a `failureReason`, telling the caller what to do next
 
 | failureReason | Meaning | What to do |
 |---|---|---|
+| `llm_unavailable`, `llm_failed` | Only an AI format failed (no model up, or a bad answer); the rest of the scrape is there | See [llm.md](llm.md) |
 | `antibot` | A bot wall, challenge page, or a refusal typical of bot protection | Use a cloud scraper; don't retry here |
 | `js_empty` | The page came back nearly empty (it needs JavaScript time) | Retry once with `waitFor: 3000` |
 | `dns` | The host name doesn't exist (checked before scraping) | Fix the URL |
@@ -113,10 +114,21 @@ options and results are in [search.md](search.md).
 These pass through to Firecrawl, with the same input clean-up and identities, and the crawl's `scrapeOptions` work
 like a scrape's. Poll `/v2/crawl/<id>` as usual.
 
+## AI features: json, summary, question, highlights, extract, classify
+
+With your own language models in `config/models.json`, Firecrawl's AI formats work on a single scrape:
+`json`, `summary`, `question`/`query` and `highlights`. So do `/v2/extract`, and two additions:
+- **`/v2/classify`:** classification with probabilities;
+- **`/v2/models`:** which models are up.
+
+A scrape may add `model` (default `"auto"`) and `think`. The reply's `frontdoor.llm` says which model answered and
+how long it took. For more, see [llm.md](llm.md).
+
+In crawls, batch scrapes and search `scrapeOptions`, the AI formats are removed with a warning. Use a scrape, or
+`/v2/extract`.
+
 ## Not available
 
-- **Firecrawl's LLM features:** `extract`, the `json` format with a prompt, `query`, `question` and `highlights`.
-  They need an LLM, which this server doesn't have yet.
 - **Proxies:** every request goes out from the server's own IP address.
 - **Firecrawl Cloud's agent tools:** the MCP tools for these are refused.
 
