@@ -54,12 +54,20 @@ echo "  using $CONF_IN"
 # ------------------------------------------------------------------ packages and host
 step "packages"
 apt-get update -q
-apt-get -y -q install ca-certificates curl gnupg jq openssl git ufw unattended-upgrades python3 >/dev/null
+apt-get -y -q install ca-certificates curl gnupg jq openssl git ufw unattended-upgrades python3 age >/dev/null
 [ "$(systemd-detect-virt 2>/dev/null)" = kvm ] && { apt-get -y -q install qemu-guest-agent >/dev/null; systemctl enable --now qemu-guest-agent >/dev/null 2>&1 || true; }
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 EOF
+if [ -n "${FC_AUTO_REBOOT_TIME:-}" ]; then
+  [[ "$FC_AUTO_REBOOT_TIME" =~ ^[0-2][0-9]:[0-5][0-9]$ ]] || die "FC_AUTO_REBOOT_TIME must look like 03:30"
+  printf 'Unattended-Upgrade::Automatic-Reboot "true";\nUnattended-Upgrade::Automatic-Reboot-WithUsers "true";\nUnattended-Upgrade::Automatic-Reboot-Time "%s";\n' \
+    "$FC_AUTO_REBOOT_TIME" > /etc/apt/apt.conf.d/52firecrawl-reboot
+  echo "  automatic reboot at $FC_AUTO_REBOOT_TIME when an update needs one"
+else
+  rm -f /etc/apt/apt.conf.d/52firecrawl-reboot
+fi
 
 if [ "$HARDEN" = 1 ]; then
   step "host hardening (skip with --no-harden)"
@@ -77,7 +85,7 @@ if [ "$HARDEN" = 1 ]; then
     AK=$(getent passwd "$FC_ADMIN_USER" | cut -d: -f6)/.ssh/authorized_keys
     if id "$FC_ADMIN_USER" >/dev/null 2>&1 && [ -s "$AK" ]; then
       printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nAllowUsers %s\n' \
-        "$FC_ADMIN_USER" > /etc/ssh/sshd_config.d/10-hardening.conf
+        "$FC_ADMIN_USER${FC_OPS_KEY:+ fcl-ops}" > /etc/ssh/sshd_config.d/10-hardening.conf
       sshd -t && systemctl reload ssh
       echo "  SSH: keys only, user $FC_ADMIN_USER only"
     else
@@ -183,6 +191,49 @@ install -m 0644 "$SRC/host/docker.service.d-10-egress.conf" /etc/systemd/system/
 systemctl daemon-reload
 "$DEST/bin/egress-firewall.sh"
 ln -sf "$DEST/bin/fcl" /usr/local/bin/fcl
+
+# ------------------------------------------------------------------ ops access for an outside agent (optional)
+step "ops access (docs/operations.md)"
+if [ -n "${FC_OPS_KEY:-}" ]; then
+  [ -n "${FC_OPS_FROM:-}" ] || die "FC_OPS_KEY is set but FC_OPS_FROM (the address it may connect from) is not"
+  [[ "$FC_OPS_KEY" =~ ^(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa)\ [A-Za-z0-9+/=]+(\ [^\"]*)?$ ]] || die "FC_OPS_KEY is not a public key line"
+  [[ "$FC_OPS_FROM" =~ ^[0-9a-fA-F.:/,*]+$ ]] || die "FC_OPS_FROM must be an address or a comma-separated list of them"
+  id fcl-ops >/dev/null 2>&1 || useradd --system --home-dir /var/lib/fcl-ops --shell /bin/sh fcl-ops
+  passwd -l fcl-ops >/dev/null 2>&1 || true
+  install -d -m 0755 -o root -g root /var/lib/fcl-ops /var/lib/fcl-ops/.ssh  # root-owned: the user can't change its key
+  printf 'command="/usr/local/bin/fcl-ops",from="%s",restrict %s\n' "$FC_OPS_FROM" "$FC_OPS_KEY" \
+    > /var/lib/fcl-ops/.ssh/authorized_keys
+  chown root:root /var/lib/fcl-ops/.ssh/authorized_keys; chmod 0644 /var/lib/fcl-ops/.ssh/authorized_keys
+  printf '#!/bin/sh\n# Forced command for the fcl-ops SSH key: the command line goes to the root whitelist as one argument.\nexec sudo -n /opt/firecrawl/bin/fcl-ops "${SSH_ORIGINAL_COMMAND:-}"\n' \
+    > /usr/local/bin/fcl-ops
+  chown root:root /usr/local/bin/fcl-ops; chmod 0755 /usr/local/bin/fcl-ops
+  T=$(mktemp)
+  echo 'fcl-ops ALL=(root) NOPASSWD: /opt/firecrawl/bin/fcl-ops' > "$T"
+  visudo -cf "$T" >/dev/null && install -m 0440 "$T" /etc/sudoers.d/fcl-ops
+  rm -f "$T"
+  if [ -f /etc/ssh/sshd_config.d/10-hardening.conf ] && ! grep -qw fcl-ops /etc/ssh/sshd_config.d/10-hardening.conf; then
+    sed -i 's/^AllowUsers .*/& fcl-ops/' /etc/ssh/sshd_config.d/10-hardening.conf
+  fi
+  # a second layer behind the key's "restrict": no terminal or forwarding for this user, whatever the key says
+  printf 'Match User fcl-ops\n    AuthenticationMethods publickey\n    PermitTTY no\n    X11Forwarding no\n    AllowTcpForwarding no\n    AllowAgentForwarding no\n    AllowStreamLocalForwarding no\n    PermitTunnel no\n    PermitUserRC no\n' \
+    > /etc/ssh/sshd_config.d/20-fcl-ops.conf
+  sshd -t && systemctl reload ssh
+  install -d -m 0700 /var/lib/fcl-ops-state
+  OPS_CLIENT=${FC_OPS_CLIENT:-ops}
+  if ! "$DEST/bin/fcl" key list | grep -qx "$OPS_CLIENT"; then
+    # the agent's API key is parked for one fcl-ops key-handoff call; it is never shown here
+    ( umask 077; "$DEST/bin/fcl" key add "$OPS_CLIENT" | grep -o 'fc-[0-9a-f]\{32\}' > /var/lib/fcl-ops-state/handoff.key )
+    echo "  API key for '$OPS_CLIENT' created and parked for fcl-ops key-handoff"
+  fi
+  echo "  fcl-ops: key from $FC_OPS_FROM only, whitelisted commands only"
+else
+  if id fcl-ops >/dev/null 2>&1; then userdel fcl-ops; echo "  removed the fcl-ops user"; fi
+  rm -rf /var/lib/fcl-ops /usr/local/bin/fcl-ops /etc/sudoers.d/fcl-ops /etc/ssh/sshd_config.d/20-fcl-ops.conf
+  if [ -f /etc/ssh/sshd_config.d/10-hardening.conf ] && grep -qw fcl-ops /etc/ssh/sshd_config.d/10-hardening.conf; then
+    sed -i 's/ fcl-ops$//' /etc/ssh/sshd_config.d/10-hardening.conf && sshd -t && systemctl reload ssh
+  fi
+  echo "  off (FC_OPS_KEY not set)"
+fi
 
 # ------------------------------------------------------------------ build and start
 step "build and start (the first build takes 5-20 minutes)"

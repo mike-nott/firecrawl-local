@@ -70,6 +70,7 @@ API key, builds and starts everything, and runs the smoke test. Then connect you
 | [docs/security.md](docs/security.md) | Networks, firewall, keys and certificates |
 | [docs/tailscale.md](docs/tailscale.md) | Remote access over Tailscale |
 | [docs/benchmark.md](docs/benchmark.md) | Measuring changes against your own list of pages |
+| [docs/operations.md](docs/operations.md) | Automatic reboots, restricted access for a monitoring agent, encrypted backups and restoring |
 | [docs/design.md](docs/design.md) | Why it is built this way, and the numbers behind it |
 
 ## Day to day

@@ -1,0 +1,158 @@
+#!/bin/bash
+# fcl-ops: the fixed list of commands an outside operations agent may run, as root, through the restricted fcl-ops
+# SSH user (see docs/operations.md). The SSH key is locked to /usr/local/bin/fcl-ops, which passes the requested
+# command line here as ONE argument; it is split into words and matched against a fixed table, never evaluated.
+#   ps | disk | reboot-required | versions | smoke | restart <service> | ca | key-handoff | backup-export
+# Anything else exits 64 with "refused" on stderr.
+set -uo pipefail
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+STATE=/var/lib/fcl-ops-state
+SERVICES="api playwright-service stealth-browser redis rabbitmq nuq-postgres frontdoor firecrawl-mcp gateway"
+FCL="$ROOT/bin/fcl"
+
+refuse() { echo "refused" >&2; logger -t fcl-ops "refused: ${CMDLINE:0:120}" 2>/dev/null || true; exit 64; }
+[ "$(id -u)" = 0 ] || { echo "fcl-ops: must run as root (through sudo)" >&2; exit 1; }
+CMDLINE="$*"
+read -r -a W <<< "$CMDLINE"  # split on whitespace only: no globbing, no expansion, no evaluation
+[ "${#W[@]}" -ge 1 ] || refuse
+set -a; . "$ROOT/config/firecrawl.env"; set +a
+export COMPOSE_ENV_FILES="$ROOT/config/firecrawl.env,$ROOT/.env"
+cd "$ROOT"
+install -d -m 0700 "$STATE"
+
+case "${W[0]}" in
+  ps|disk|reboot-required|versions|smoke|ca|key-handoff|backup-export) [ "${#W[@]}" = 1 ] || refuse ;;
+  restart) [ "${#W[@]}" = 2 ] && [[ " $SERVICES " == *" ${W[1]} "* ]] || refuse ;;
+  *) refuse ;;
+esac
+logger -t fcl-ops "run: ${W[*]}" 2>/dev/null || true
+
+case "${W[0]}" in
+  ps)
+    SERVICES="$SERVICES" STATE="$STATE" python3 -I - <<'PY'
+import json, os, subprocess, time
+from datetime import datetime, timezone
+state_file = os.path.join(os.environ["STATE"], "health.json")
+try:
+    seen = json.load(open(state_file))
+except (OSError, ValueError):
+    seen = {}
+now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+out = []
+for svc in os.environ["SERVICES"].split():
+    r = subprocess.run(["docker", "inspect", f"firecrawl-{svc}-1"], capture_output=True, text=True)
+    try:
+        st = json.loads(r.stdout)[0]["State"]
+        state = st.get("Status", "unknown")
+        health = (st.get("Health") or {}).get("Status") or "none"
+        started = st.get("StartedAt", "")[:19] + "+00:00"
+    except (ValueError, IndexError, KeyError):
+        state, health, started = "missing", "none", now
+    key = f"{state}/{health}"
+    prev = seen.get(svc) or {}
+    if prev.get("key") != key:
+        # first time this state is seen: a fresh container's state began when it started
+        prev = {"key": key, "since": started if not prev else now}
+    seen[svc] = prev
+    out.append({"name": svc, "state": state, "health": health, "since": prev["since"]})
+tmp = state_file + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(seen, f)
+os.replace(tmp, state_file)
+print(json.dumps({"services": out}))
+PY
+    ;;
+  disk)
+    df -P / | awk 'NR==2 {gsub("%","",$5); printf "{\"mount\":\"/\",\"used_pct\":%d}\n", $5}' ;;
+  reboot-required)
+    [ -f /var/run/reboot-required ] && echo '{"required":true}' || echo '{"required":false}' ;;
+  versions)
+    SERVICES="$SERVICES" ROOT="$ROOT" python3 -I - <<'PY'
+import json, os, re, subprocess
+root = os.environ["ROOT"]
+images = []
+for svc in os.environ["SERVICES"].split():
+    r = subprocess.run(["docker", "inspect", "-f", "{{.Config.Image}} {{.Image}}", f"firecrawl-{svc}-1"],
+                       capture_output=True, text=True)
+    ref, _, img_id = r.stdout.strip().partition(" ")
+    rd = subprocess.run(["docker", "image", "inspect", "-f", "{{json .RepoDigests}}", img_id], capture_output=True,
+                        text=True).stdout.strip()
+    digests = json.loads(rd) if rd.startswith("[") else []
+    name = ref.split("@")[0]
+    tag = name.rsplit(":", 1)[1] if ":" in name.split("/")[-1] else None
+    images.append({"service": svc, "image": name.rsplit(":", 1)[0] if tag else name,
+                   "digest": (digests[0].split("@")[1] if digests else img_id), "version": tag,
+                   "local_build": not digests})
+py = {}
+try:
+    for line in open(os.path.join(root, "stealth-browser/requirements.txt")):
+        m = re.match(r"^\s*([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*==\s*([^\s;#]+)", line)
+        if m and m.group(1).lower() in ("camoufox", "playwright"):
+            py[m.group(1).lower()] = m.group(2)
+except OSError:
+    pass
+tags = subprocess.run(["git", "-C", os.path.join(root, "src"), "tag", "--points-at", "HEAD"],
+                      capture_output=True, text=True).stdout.split()
+# several tags can point at the same commit: report the newest
+src = max(tags, key=lambda t: [int(x) if x.isdigit() else 0 for x in re.findall(r"\d+", t)]) if tags else None
+print(json.dumps({"images": images, "python": py, "firecrawl_source": src}))
+PY
+    ;;
+  smoke)
+    out=$(mktemp); trap 'rm -f "$out"' EXIT
+    "$FCL" smoke 2>&1 | tee "$out"
+    rc=${PIPESTATUS[0]}
+    python3 -I - "$out" <<'PY'
+import json, re, sys
+lines = open(sys.argv[1], errors="replace").read().splitlines()
+passed = [l for l in lines if l.startswith("  PASS  ")]
+failed = [re.sub(r"\s{2,}.*$", "", l[8:]).strip() for l in lines if l.startswith("  FAIL  ")]
+print(json.dumps({"checks": len(passed) + len(failed), "failed": len(failed), "failed_names": failed}))
+PY
+    exit "$rc" ;;
+  restart)
+    "$FCL" restart "${W[1]}" >&2 ;;
+  ca)
+    cat "$ROOT/tls/ca.crt" ;;
+  key-handoff)
+    f="$STATE/handoff.key"
+    [ -s "$f" ] || { echo "fcl-ops: already handed off (or never parked)" >&2; exit 1; }
+    cat "$f"
+    shred -u "$f" 2>/dev/null || rm -f "$f" ;;
+  backup-export)
+    [ -n "${FC_BACKUP_RECIPIENT:-}" ] || { echo "fcl-ops: FC_BACKUP_RECIPIENT is not set; refusing to export unencrypted" >&2; exit 1; }
+    command -v age >/dev/null || { echo "fcl-ops: age is not installed" >&2; exit 1; }
+    stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
+    chmod 700 "$stage"
+    missing=0
+    for p in config secrets tls .env; do
+      if [ -e "$ROOT/$p" ]; then cp -a "$ROOT/$p" "$stage/"; else echo "fcl-ops: missing $p" >&2; missing=1; fi
+    done
+    mkdir -p "$stage/browser-state" "$stage/frontdoor-data"
+    for f in google-session.json google-identity.json google-pause.json; do
+      if ! "$FCL" compose cp "stealth-browser:/state/$f" "$stage/browser-state/$f" >/dev/null 2>&1; then
+        if [ "$f" = google-pause.json ]; then echo "fcl-ops: $f not present (normal: it exists only after Google has paused search)" >&2
+        else echo "fcl-ops: missing $f" >&2; missing=1; fi
+      fi
+    done
+    if "$FCL" compose exec -T frontdoor python -c "
+import sqlite3
+src = sqlite3.connect('/data/frontdoor.db'); dst = sqlite3.connect('/tmp/frontdoor-backup.db')
+src.backup(dst); dst.execute('DROP TABLE IF EXISTS cache'); dst.commit(); dst.execute('VACUUM'); dst.close()" >&2 \
+       && "$FCL" compose cp frontdoor:/tmp/frontdoor-backup.db "$stage/frontdoor-data/frontdoor.db" >/dev/null 2>&1; then
+      "$FCL" compose exec -T frontdoor rm -f /tmp/frontdoor-backup.db >/dev/null 2>&1 || true
+    else
+      echo "fcl-ops: could not copy frontdoor.db" >&2; missing=1
+    fi
+    [ "$missing" = 0 ] || { echo "fcl-ops: backup incomplete; nothing exported" >&2; exit 1; }
+    {
+      echo "firecrawl-local backup, exported $(date -u +%Y-%m-%dT%H:%M:%SZ) from $(hostname)"
+      echo "Encrypted with age to FC_BACKUP_RECIPIENT. Restore steps: docs/operations.md. Sizes in bytes; no values."
+      [ -e "$stage/browser-state/google-pause.json" ] || echo "note: browser-state/google-pause.json absent (optional)"
+      (cd "$stage" && find . -type f ! -name MANIFEST.txt -printf '%P %s\n' | sort)
+    } > "$stage/MANIFEST.txt"
+    tar -C "$stage" -cf - . | age -r "$FC_BACKUP_RECIPIENT"
+    rc=$?
+    [ "$rc" = 0 ] || echo "fcl-ops: encryption failed" >&2
+    exit "$rc" ;;
+esac

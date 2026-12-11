@@ -75,8 +75,18 @@ Signed-in search uses a spare Google account. Only its Google cookies are stored
 volume (mode 600). They are used only for Google result pages; every other Google page is fetched signed out. The
 password is typed into Google's page over a one-time VNC session and is never stored.
 
+## Operations access and backups
+
+- **An outside monitoring or backup agent** gets its own user, `fcl-ops`. Its key works only from the configured
+  address, runs only a fixed list of commands, and has no shell, terminal or forwarding. Its sudo rule covers that one
+  program and nothing else.
+- **Backups contain every secret,** so they are encrypted with age before they leave the server.
+
+See [operations.md](operations.md).
+
 ## Updates
 
-- **Host:** unattended security upgrades are on.
+- **Host:** unattended security upgrades are on. With `FC_AUTO_REBOOT_TIME`, the server reboots at that time when an
+  update needs it.
 - **Images:** pinned by digest. Update them deliberately, with `git pull && sudo ./install.sh`.
 - **Tailscale:** updates itself (`tailscale set --auto-update`).
