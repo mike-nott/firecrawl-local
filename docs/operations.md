@@ -30,7 +30,7 @@ Set these in `config/firecrawl.env`, then re-run `install.sh`:
 | `FC_OPS_KEY` | The agent's SSH public key line, e.g. `"ssh-ed25519 AAAA... ops@monitor"` |
 | `FC_OPS_FROM` | The address (or comma-separated addresses) it connects from |
 | `FC_OPS_CLIENT` | The name of the API key made for it (default `ops`) |
-| `FC_BACKUP_RECIPIENT` | The age public key that backups are encrypted to (see below) |
+| `FC_BACKUP_RECIPIENT` | Optional: an age public key to encrypt backups to (see below) |
 
 **What the installer sets up:**
 - **A system user, `fcl-ops`,** with no password and no other login.
@@ -58,7 +58,7 @@ ssh -i ops_key fcl-ops@<server> ps
 | `restart <service>` | Restarts one of: `api`, `playwright-service`, `stealth-browser`, `redis`, `rabbitmq`, `nuq-postgres`, `frontdoor`, `firecrawl-mcp`, `gateway` |
 | `ca` | The local CA certificate (public), so the agent can verify TLS to the LAN address |
 | `key-handoff` | Prints the agent's API key **once** and deletes the stored copy. Later calls exit 1. |
-| `backup-export` | An **age-encrypted** tar on stdout (see below) |
+| `backup-export` | A tar on stdout (encrypted with age if `FC_BACKUP_RECIPIENT` is set; see below) |
 
 **Good practice for the agent:**
 - Docker restarts containers that crash, but not ones that hang. So restart a service that stays `unhealthy` for
@@ -89,26 +89,26 @@ sudo rule and the wrapper. Then run `sudo fcl key revoke <FC_OPS_CLIENT>`.
 **What it leaves out:** the queue and database contents (transient), the page cache, and Firecrawl's source (cloned
 again by the installer).
 
-**Encryption:** the archive holds every secret the server has, so it is always encrypted with
-[age](https://age-encryption.org), to `FC_BACKUP_RECIPIENT`. Without that setting, `backup-export` refuses to run.
+**Plain or encrypted:** by default, the archive is a plain tar. **It contains every secret the server has** (API
+keys, the CA's private key, the Google session), so store it only somewhere private, such as a NAS share that only
+you can read.
 
-Make the key pair on your own computer, and keep the private key somewhere safe, such as a password manager.
-**Without it, no backup can be restored.**
+**To encrypt it,** set `FC_BACKUP_RECIPIENT` to an [age](https://age-encryption.org) public key. The NAS then holds
+only ciphertext, but restoring needs the matching private key: lose it, and the backups are useless.
 
 ```sh
-age-keygen -pq=false -o ~/.config/firecrawl-local/backup-identity.txt    # private: keep safe
-age-keygen -y ~/.config/firecrawl-local/backup-identity.txt              # public: the age1... value for the config
+age-keygen -pq=false -o backup-identity.txt     # private: keep safe
+age-keygen -y backup-identity.txt               # public: the age1... value for FC_BACKUP_RECIPIENT
 ```
 
-`-pq=false` makes a classic key, which Ubuntu 24.04's packaged `age` can use. Newer age versions make post-quantum
-keys by default.
+`-pq=false` makes a classic key, which Ubuntu 24.04's packaged `age` can use.
 
 ## Restoring from a backup
 
 On a fresh server installed with the same `config/firecrawl.env`, or on the old one:
 
-1. **Decrypt and unpack** on your computer:
-   `age -d -i backup-identity.txt firecrawl-2026-12-11.tar.age | tar -x -C restore/`
+1. **Unpack** on your computer: `tar -x -f firecrawl-2026-12-11.tar -C restore/`. For an encrypted backup, use
+   `age -d -i backup-identity.txt firecrawl-2026-12-11.tar.age | tar -x -C restore/`.
 2. **Copy the files back** to the server, as root:
    - `restore/config`, `restore/secrets`, `restore/tls` and `restore/.env` → `/opt/firecrawl/`;
    - keep the permissions: `secrets/` and `tls/` 0700, the files in them 0600, except `search_keys.env` and
@@ -126,9 +126,5 @@ On a fresh server installed with the same `config/firecrawl.env`, or on the old 
    The page cache table is recreated empty.
 6. **Check:** `sudo fcl smoke`.
 
-**Test a restore now and then:** decrypt the latest backup and list it, without unpacking its secrets anywhere
-shared:
-
-```sh
-age -d -i backup-identity.txt latest.tar.age | tar -t -v
-```
+**Test a restore now and then:** list the latest backup without unpacking its secrets anywhere shared:
+`tar -t -v -f latest.tar`.

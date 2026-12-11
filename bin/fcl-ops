@@ -3,6 +3,7 @@
 # SSH user (see docs/operations.md). The SSH key is locked to /usr/local/bin/fcl-ops, which passes the requested
 # command line here as ONE argument; it is split into words and matched against a fixed table, never evaluated.
 #   ps | disk | reboot-required | versions | smoke | restart <service> | ca | key-handoff | backup-export
+# backup-export writes a plain tar, or an age-encrypted one when FC_BACKUP_RECIPIENT is set.
 # Anything else exits 64 with "refused" on stderr.
 set -uo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -120,8 +121,9 @@ PY
     cat "$f"
     shred -u "$f" 2>/dev/null || rm -f "$f" ;;
   backup-export)
-    [ -n "${FC_BACKUP_RECIPIENT:-}" ] || { echo "fcl-ops: FC_BACKUP_RECIPIENT is not set; refusing to export unencrypted" >&2; exit 1; }
-    command -v age >/dev/null || { echo "fcl-ops: age is not installed" >&2; exit 1; }
+    if [ -n "${FC_BACKUP_RECIPIENT:-}" ]; then
+      command -v age >/dev/null || { echo "fcl-ops: age is not installed" >&2; exit 1; }
+    fi
     stage=$(mktemp -d); trap 'rm -rf "$stage"' EXIT
     chmod 700 "$stage"
     missing=0
@@ -147,12 +149,16 @@ src.backup(dst); dst.execute('DROP TABLE IF EXISTS cache'); dst.commit(); dst.ex
     [ "$missing" = 0 ] || { echo "fcl-ops: backup incomplete; nothing exported" >&2; exit 1; }
     {
       echo "firecrawl-local backup, exported $(date -u +%Y-%m-%dT%H:%M:%SZ) from $(hostname)"
-      echo "Encrypted with age to FC_BACKUP_RECIPIENT. Restore steps: docs/operations.md. Sizes in bytes; no values."
+      echo "Restore steps: docs/operations.md. Sizes in bytes; no values. Contains every secret: keep it private."
       [ -e "$stage/browser-state/google-pause.json" ] || echo "note: browser-state/google-pause.json absent (optional)"
       (cd "$stage" && find . -type f ! -name MANIFEST.txt -printf '%P %s\n' | sort)
     } > "$stage/MANIFEST.txt"
-    tar -C "$stage" -cf - . | age -r "$FC_BACKUP_RECIPIENT"
+    if [ -n "${FC_BACKUP_RECIPIENT:-}" ]; then
+      tar -C "$stage" -cf - . | age -r "$FC_BACKUP_RECIPIENT"   # optional: encrypted to an age key
+    else
+      tar -C "$stage" -cf - .
+    fi
     rc=$?
-    [ "$rc" = 0 ] || echo "fcl-ops: encryption failed" >&2
+    [ "$rc" = 0 ] || echo "fcl-ops: export failed" >&2
     exit "$rc" ;;
 esac

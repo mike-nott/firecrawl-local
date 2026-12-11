@@ -80,7 +80,8 @@ password is typed into Google's page over a one-time VNC session and is never st
 - **An outside monitoring or backup agent** gets its own user, `fcl-ops`. Its key works only from the configured
   address, runs only a fixed list of commands, and has no shell, terminal or forwarding. Its sudo rule covers that one
   program and nothing else.
-- **Backups contain every secret,** so they are encrypted with age before they leave the server.
+- **Backups contain every secret.** They are plain tar files by default, so keep them somewhere private, or set
+  `FC_BACKUP_RECIPIENT` to have them encrypted with age before they leave the server.
 
 See [operations.md](operations.md).
 
