@@ -19,6 +19,8 @@ fail() { printf '  FAIL  %s %s\n' "$1" "${2:-}"; FAILS=$((FAILS+1)); }
 info() { printf '  INFO  %s\n' "$1"; }
 has_engine() { case ",${FC_SEARCH_ENGINES:-google,bing}," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 FREE1=$(echo "${FC_SEARCH_ENGINES:-google,bing}" | cut -d, -f1)
+# the language and depth checks prefer Bing: anonymous Google returns too few results for a depth check
+has_engine bing && FREE1=bing
 # Addresses containers must not reach: the resolver's web page, this server's own LAN address, the internal gateway
 # address of the llm network, plus FC_BLOCK_TEST_TARGETS (URLs are fetched, host:port pairs are connected to).
 _n=${FC_LLM_SUBNET:-172.30.2.0/24}; _n=${_n%/*}; LLM_GW=${_n%.*}.1
@@ -149,8 +151,10 @@ echo "$R" | jq -e '.frontdoor.paid == null' >/dev/null && [ "$P0" = "$P1" ] && p
 for e in google bing; do has_engine $e || continue; info "engine $e: $(echo "$R" | jq -r ".frontdoor.engines.$e // \"missing\"") ($(echo "$R" | jq -r ".frontdoor.counts.$e // 0") results)"; done
 if has_engine google; then
   info "Google session: $(echo "$R" | jq -r '.frontdoor.google.session // "missing"'), unresolved $(echo "$R" | jq -r '.frontdoor.google.unresolved // "?"')"
-  [ "$(echo "$R" | jq -r '.frontdoor.counts.google // 0')" -ge 5 ] && pass "Google results parsed" || fail "Google results parsed" "$(echo "$R" | jq -c .frontdoor.engines)"
-  if docker compose exec -T stealth-browser test -f /state/google-session.json 2>/dev/null; then
+  if docker compose exec -T stealth-browser test -f /state/google-session.json 2>/dev/null; then GMIN=5; else GMIN=1; fi
+  # anonymous mode resolves Google's /goto links one by one, within a time budget, so it returns fewer results
+  [ "$(echo "$R" | jq -r '.frontdoor.counts.google // 0')" -ge $GMIN ] && pass "Google results parsed ($(echo "$R" | jq -r '.frontdoor.counts.google // 0'))" || fail "Google results parsed" "$(echo "$R" | jq -c .frontdoor.engines)"
+  if [ $GMIN = 5 ]; then
     echo "$R" | jq -e '.frontdoor.google.session == "signed_in" and .frontdoor.google.unresolved == 0' >/dev/null && pass "Google session signed in, every result has its real URL" || fail "Google session signed in" "$(echo "$R" | jq -c .frontdoor.google) (fix: sudo fcl google-signin)"
     M1=$(docker compose exec -T stealth-browser stat -c %Y /state/google-session.json 2>/dev/null || echo none)
     R2=$(api "$BASE/v2/scrape" -d '{"url":"https://myaccount.google.com/","formats":["markdown"],"maxAge":0}')

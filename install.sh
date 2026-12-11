@@ -178,7 +178,7 @@ systemctl daemon-reload
 ln -sf "$DEST/bin/fcl" /usr/local/bin/fcl
 
 # ------------------------------------------------------------------ build and start
-step "build and start (the first build takes 10-20 minutes)"
+step "build and start (the first build takes 5-20 minutes)"
 "$DEST/bin/fcl" compose build -q
 "$DEST/bin/fcl" up --remove-orphans
 printf '  waiting for the services to be healthy'

@@ -51,7 +51,7 @@ The rest is explained in [configuration.md](configuration.md).
    - a local certificate authority and a server certificate for `FC_HOSTNAME` and `FC_LAN_IP`, in `/opt/firecrawl/tls/`;
    - **your first API key**, for the client named after `FC_ADMIN_USER`. It is printed once: store it straight away.
 7. **The egress firewall**, re-applied every time Docker starts.
-8. **Builds and starts the stack.** The first build takes 10 to 20 minutes, mostly the browser image.
+8. **Builds and starts the stack.** The first build takes 5 to 20 minutes, mostly the browser image.
 9. **Optional `--tailscale`:** joins your tailnet. See [tailscale.md](tailscale.md).
 10. **The smoke test:** about 80 checks, which take a few minutes. A few search checks may show INFO lines; that's fine.
 
