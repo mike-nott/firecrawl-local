@@ -117,7 +117,8 @@ like a scrape's. Poll `/v2/crawl/<id>` as usual.
 ## AI features: json, summary, question, highlights, extract, classify
 
 With your own language models in `config/models.json`, Firecrawl's AI formats work on a single scrape:
-`json`, `summary`, `question`/`query` and `highlights`. So do `/v2/extract`, and two additions:
+`json`, `summary`, `question`/`query` and `highlights`. So do `/v2/extract`, and three additions:
+- **`/v2/ask`:** a short answer to one question, with quotes checked against the page;
 - **`/v2/classify`:** classification with probabilities;
 - **`/v2/models`:** which models are up.
 

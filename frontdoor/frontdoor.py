@@ -626,7 +626,7 @@ def do_map(body, headers, warnings):
 EXTRACT_JOBS = {}  # id -> {"created", "status", "result"}; kept in memory for a day
 EXTRACT_TTL = 24 * 3600
 LLM_STATUS = {"llm_bad_request": 400, "llm_unavailable": 503, "llm_failed": 502}
-AI_TOOLS = {"firecrawl_extract", "firecrawl_classify", "firecrawl_models"}
+AI_TOOLS = {"firecrawl_extract", "firecrawl_classify", "firecrawl_models", "firecrawl_ask"}
 EXTRACT_SCRAPE_KEYS = {"onlyMainContent", "includeTags", "excludeTags", "waitFor", "timeout", "headers", "location",
                        "mobile", "identity", "maxAge", "skipTlsVerification", "blockAds"}
 
@@ -757,6 +757,80 @@ def run_extract(body, agent, warnings):
     fd["seconds"] = round(time.time() - t0, 1)
     return 200, {"success": True, "status": "completed", "data": data, "frontdoor": fd,
                  "expiresAt": datetime.fromtimestamp(time.time() + EXTRACT_TTL, timezone.utc).isoformat()}
+
+
+def norm_text(t):
+    """For quote checking: markdown links and emphasis removed, punctuation spacing and case ignored."""
+    t = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", t or "")
+    t = re.sub(r"[*_`#>|]+", " ", t)
+    t = t.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    t = t.replace("\u2013", "-").replace("\u2014", "-").replace("\u00a0", " ")
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def verify_quotes(quotes, pages):
+    """Keep only quotes that appear in the pages (each part, for a quote with an ellipsis). -> (kept, dropped)"""
+    texts = {u: norm_text(md) for u, md in pages}
+    kept, dropped = [], 0
+    for q in (quotes or [])[:3]:
+        if not isinstance(q, dict) or not str(q.get("text") or "").strip():
+            continue
+        parts = [p for p in (norm_text(x).strip(" .\"'") for x in re.split(r"\.\.\.|\u2026", str(q["text"])))
+                 if len(p) >= 4]
+        order = [q.get("url")] + [u for u in texts if u != q.get("url")]
+        hit = next((u for u in order if u in texts and parts and all(p in texts[u] for p in parts)), None)
+        if hit:
+            kept.append({"text": str(q["text"]).strip()[:400], "url": hit})
+        else:
+            dropped += 1
+    return kept, dropped
+
+
+def run_ask(body, agent, warnings):
+    """/v2/ask: a short answer from 1-10 pages, with quotes the server checks against the pages."""
+    t0 = time.time()
+    question = str(body.get("question") or "").strip()
+    urls = body.get("urls") or ([body["url"]] if body.get("url") else [])
+    if isinstance(urls, str):
+        urls = [urls]
+    if not question or not isinstance(urls, list) or not urls:
+        return 400, {"success": False, "failureReason": "llm_bad_request", "error": "ask needs a question and a url"}
+    if len(urls) > 10:
+        warnings.append(f"only the first 10 of {len(urls)} URLs are used")
+    clean = []
+    for u in [str(u) for u in urls][:10]:
+        if u not in clean:
+            clean.append(u)
+    from concurrent.futures import ThreadPoolExecutor
+    so = body.get("scrapeOptions") if isinstance(body.get("scrapeOptions"), dict) else {}
+    with ThreadPoolExecutor(min(4, len(clean))) as ex:
+        pages = list(ex.map(lambda u: (u, *fetch_markdown(u, so, warnings)), clean))
+    sources = [{"url": u, "ok": bool(md), "failureReason": r} for u, md, r in pages]
+    got = [(u, md) for u, md, _r in pages if md]
+    fd = {"sources": sources, "warnings": warnings}
+    if not got:
+        return 200, {"success": False, "error": "none of the pages could be read",
+                     "failureReason": next((r for _u, _m, r in pages if r), "other"), "frontdoor": fd}
+    text = "\n\n".join(llm.page_block(u, md) for u, md in got)
+    try:
+        out, m = BRIDGE.chat(body.get("model"), llm.SYS_ASK, f"Question: {question}\n\nPages:", text,
+                             schema=llm.ASK_SCHEMA, want_json=True, think=bool(body.get("think")))
+    except llm.LLMError as e:
+        record_llm(agent, "ask", e.meta, False, e.reason)
+        return LLM_STATUS.get(e.reason, 502), {"success": False, "failureReason": e.reason, "error": e.message,
+                                                "frontdoor": {**fd, "llm": e.meta}}
+    out = out if isinstance(out, dict) else {}
+    found = bool(out.get("found"))
+    quotes, dropped = verify_quotes(out.get("quotes"), got) if found else ([], 0)
+    if dropped:
+        warnings.append(f"{dropped} quote(s) were not found word for word on the page and were removed")
+    verified = found and bool(quotes)
+    if found and not quotes:
+        warnings.append("answer not backed by a quote from the page; check it")
+    record_llm(agent, "ask", m, True)
+    fd.update(llm=m, seconds=round(time.time() - t0, 1))
+    return 200, {"success": True, "data": {"answer": str(out.get("answer") or "").strip(), "found": found,
+                                            "verified": verified, "quotes": quotes}, "frontdoor": fd}
 
 
 def start_extract(body, agent, warnings):
@@ -1675,7 +1749,9 @@ def rpc_messages(raw):
     return m if isinstance(m, list) else [m] if isinstance(m, dict) else []
 
 
-AI_INSTRUCTIONS = """- AI features use this server's own language models, free: firecrawl_scrape with the summary format;
+AI_INSTRUCTIONS = """- For one specific fact from a page (phone, price, hours, yes/no), use firecrawl_ask instead of reading the
+  whole page: a short answer with quotes the server checked against the page; check data.verified.
+- AI features use this server's own language models, free: firecrawl_scrape with the summary format;
   firecrawl_extract (JSON from 1-10 pages, given a prompt and/or a JSON schema); @CLASSIFY@firecrawl_models (which models
   are up now). Choose a model with model: @GUIDE@. model "auto" (the default) uses the first available model and falls
   back to the next if one is down; frontdoor.llm.model says which answered. think: true lets the model reason first:
@@ -1721,6 +1797,19 @@ def ai_tools():
               "now, what each is good for and which is the default.", "inputSchema": {"type": "object",
               "properties": {}}}]
     if BRIDGE.chat_enabled():
+        tools.append({"name": "firecrawl_ask", "description": (
+            "For one fact or a yes/no about a page (a phone number, a price, opening hours, do they offer X): a short "
+            "answer with the page's own words as evidence, instead of the whole page. Free, about a second after the "
+            "page loads; 1-10 pages. data.found says whether the pages answer it; data.verified is true only when "
+            "the server found the quoted words on the page, so trust an answer that is not verified less. Pages are "
+            "scraped through the normal path (cache, retries; frontdoor.sources shows each page). Models: "
+            + BRIDGE.guide()),
+            "inputSchema": {"type": "object", "required": ["question"], "properties": {
+                "url": {"type": "string", "description": "The page to read."},
+                "urls": {"type": "array", "items": {"type": "string"}, "maxItems": 10,
+                         "description": "Several pages to read together (instead of url)."},
+                "question": {"type": "string", "description": "What you want to know."},
+                "model": model_prop("chat"), "think": THINK_PROP}}})
         tools.append({"name": "firecrawl_extract", "description": (
             "Extracts structured data (JSON) from 1-10 web pages with this server's own language model, free. Give a "
             "prompt (what to extract) and/or a JSON schema (the shape). The pages are scraped through the normal path "
@@ -1875,6 +1964,11 @@ class Handler(BaseHTTPRequestHandler):
         warnings = []
         if name == "firecrawl_models":
             payload = models_reply()
+        elif name == "firecrawl_ask":
+            if not BRIDGE.chat_enabled():
+                payload = {"success": False, "error": "no language model is configured on this server"}
+            else:
+                _st, payload = run_ask(args, label, warnings)
         elif name == "firecrawl_extract":
             if not BRIDGE.chat_enabled():
                 payload = {"success": False, "error": "no language model is configured on this server"}
@@ -2088,6 +2182,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(503, {"success": False, "failureReason": "llm_unavailable",
                                                 "error": "extract needs a language model; none is configured here"})
                 self.send_json(200, start_extract(body, self.agent(), warnings))
+            elif path == "/v2/ask":
+                if not BRIDGE.chat_enabled():
+                    return self.send_json(503, {"success": False, "failureReason": "llm_unavailable",
+                                                "error": "ask needs a language model; none is configured here"})
+                http, j = run_ask(body, self.agent(), warnings)
+                record(self.agent(), path, ",".join(sorted({domain_of(str(x)) for x in
+                                                            (body.get("urls") or [body.get("url") or ""])}))[:200],
+                       "ok" if j.get("success") else "failed", None if j.get("success") else j.get("failureReason"),
+                       time.time() - t0)
+                self.send_json(http, j)
             elif path == "/v2/classify":
                 if not BRIDGE.classify_enabled():
                     return self.send_json(503, {"success": False, "failureReason": "llm_unavailable",

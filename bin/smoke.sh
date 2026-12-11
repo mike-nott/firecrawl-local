@@ -232,7 +232,7 @@ R=$(mcp '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersio
 echo "$R" | jq -e '.result.instructions | test("failureReason")' >/dev/null && pass "MCP initialize with local instructions" || fail "MCP initialize" "$(echo "$R" | head -c 200)"
 R=$(mcp '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
 WANT_TOOLS='["firecrawl_check_crawl_status","firecrawl_crawl","firecrawl_map","firecrawl_scrape","firecrawl_search"]'
-[ -r config/models.json ] && WANT_TOOLS=$(echo "$WANT_TOOLS" | jq -c --argjson c "$(jq '[.models[]?.kind] | index("systemone") != null' config/models.json)" '. + ["firecrawl_extract","firecrawl_models"] + (if $c then ["firecrawl_classify"] else [] end) | sort')
+[ -r config/models.json ] && WANT_TOOLS=$(echo "$WANT_TOOLS" | jq -c --argjson c "$(jq '[.models[]?.kind] | index("systemone") != null' config/models.json)" '. + ["firecrawl_ask","firecrawl_extract","firecrawl_models"] + (if $c then ["firecrawl_classify"] else [] end) | sort')
 [ "$(echo "$R" | jq -c '[.result.tools[].name] | sort')" = "$WANT_TOOLS" ] && pass "MCP tools/list = $(echo "$WANT_TOOLS" | jq length) tools (local and AI)" || fail "MCP tools/list" "$(echo "$R" | jq -c '[.result.tools[]?.name]')"
 WANT=$(printf '%s\n' all ${PAID} | jq -R . | jq -sc .)
 echo "$R" | jq -e --argjson w "$WANT" '.result.tools[] | select(.name == "firecrawl_search") | .inputSchema.properties.engines.items.enum as $e | all($w[]; . as $x | $e | index($x))' >/dev/null && pass "MCP search lists 'all' and the paid engines with keys" || fail "MCP search engines enum"
@@ -307,6 +307,13 @@ except Exception as e: print('BLOCKED', type(e).__name__)"
     ST=none
     for _ in $(seq 1 60); do [ -n "$ID" ] || break; R=$(api "$BASE/v2/extract/$ID"); ST=$(echo "$R" | jq -r .status); [ "$ST" = processing ] || break; sleep 2; done
     echo "$R" | jq -e '.status == "completed" and (.data.pages | length) == 2' >/dev/null && pass "extract over 2 pages ($(echo "$R" | jq -r '.frontdoor.llm | "\(.model) \(.seconds)s"'))" || fail "extract over 2 pages" "$(echo "$R" | jq -c '{s: .status, d: .data, e: .error}' | head -c 300)"
+    R=$(api "$BASE/v2/ask" -d '{"url":"https://example.com","question":"What may this domain be used for?"}')
+    echo "$R" | jq -e '.data.found == true and .data.verified == true and (.data.quotes | length) >= 1 and (.data.answer | length) > 3' >/dev/null \
+      && pass "ask: short answer with a quote checked on the page ($(echo "$R" | jq -r '.frontdoor.llm | "\(.model) \(.seconds)s"'))" || fail "ask (answer found)" "$(echo "$R" | jq -c '{d: .data, w: .frontdoor.warnings}' | head -c 400)"
+    R=$(api "$BASE/v2/ask" -d '{"url":"https://example.com","question":"What is the chief executive'"'"'s mobile phone number?"}')
+    echo "$R" | jq -e '.data.found == false and (.data.quotes | length) == 0' >/dev/null && pass "ask: says not found when the page doesn't answer" || fail "ask (not on the page)" "$(echo "$R" | jq -c .data | head -c 300)"
+    R=$(mcp '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"firecrawl_ask","arguments":{"url":"https://books.toscrape.com","question":"What is the price of A Light in the Attic?"}}}')
+    echo "$R" | jq -e '(.result.content[0].text | fromjson | .data.verified == true and (.data.answer | test("51.77")))' >/dev/null && pass "MCP firecrawl_ask (price, verified)" || fail "MCP firecrawl_ask" "$(echo "$R" | head -c 300)"
     R=$(mcp '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"firecrawl_extract","arguments":{"urls":["https://example.com"],"prompt":"Give the page title.","schema":'"$SCHEMA"'}}}')
     echo "$R" | jq -e '(.result.content[0].text | fromjson | .data.title | test("Example"; "i")) and (.result.isError != true)' >/dev/null && pass "MCP firecrawl_extract" || fail "MCP firecrawl_extract" "$(echo "$R" | head -c 300)"
     R=$(mcp '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"firecrawl_scrape","arguments":{"url":"https://example.com","formats":["summary"],"model":"auto"}}}')

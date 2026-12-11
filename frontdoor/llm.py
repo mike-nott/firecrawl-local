@@ -319,6 +319,20 @@ SYS_HIGHLIGHTS = ("You find passages in a web page. Copy, word for word, the pas
                   "relevant, reply with an empty message.")
 
 
+SYS_ASK = ("You answer a question from web pages. Use only the pages given. Reply with one JSON object: \"answer\" "
+           "(short: a phrase or a sentence or two, in the language of the question), \"found\" (true if the pages "
+           "answer it, even partly: e.g. several department numbers when asked for one number; then say what they "
+           "are), and \"quotes\": up to 3 passages copied word for word from the pages that "
+           "support the answer, each with the url of its page. Copy quotes exactly, shortest useful passage, no "
+           "changes. If the pages do not answer it, set found to false, say so briefly in answer, and give no quotes. "
+           "Never guess.")
+ASK_SCHEMA = {"type": "object", "required": ["answer", "found", "quotes"], "properties": {
+    "answer": {"type": "string"}, "found": {"type": "boolean"},
+    "quotes": {"type": "array", "maxItems": 3, "items": {"type": "object", "required": ["text", "url"],
+                                                          "properties": {"text": {"type": "string"},
+                                                                         "url": {"type": "string"}}}}}}
+
+
 def page_block(url, markdown):
     return f"<page url=\"{url}\">\n{markdown}\n</page>"
 

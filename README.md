@@ -39,7 +39,8 @@ Server (Ubuntu 24.04, Docker)
   monthly cap each.
 - **Identities:** look like a phone, another country's visitor, Googlebot or Bingbot, per request.
 - **Your own language models** for Firecrawl's AI features: JSON extraction, summaries, questions, `/v2/extract`, and
-  classification with probabilities. Models are discovered live; each request may choose one, and a model that is down
+  classification with probabilities. **Ask** gives an agent a short answer with quotes the server has checked against
+  the page, instead of the whole page. Models are discovered live; each request may choose one, and a model that is down
   hands over to the next.
 - **For agents:** an MCP endpoint on the server, per-agent usage on `/status`, and instructions that tell the agent
   how to use this server.

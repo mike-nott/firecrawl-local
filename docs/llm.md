@@ -9,6 +9,7 @@ vLLM, LM Studio...) or a hosted OpenAI-compatible API, and these work:
 | Summary | scrape `formats: ["summary"]` | `data.summary` |
 | Question about a page | scrape `formats: [{"type": "question", "question": "..."}]` (or the older `query`) | `data.answer` |
 | Relevant passages, word for word | scrape `formats: [{"type": "highlights", "query": "..."}]` | `data.highlights` |
+| A short answer to one question, with checked quotes | `POST /v2/ask`, or the MCP tool `firecrawl_ask` | `data.answer` |
 | JSON from up to 10 pages at once | `POST /v2/extract` (Firecrawl's API), or the MCP tool `firecrawl_extract` | `data` |
 | Classification with probabilities | `POST /v2/classify`, or the MCP tool `firecrawl_classify` | `data.answers` |
 | Which models are up | `GET /v2/models`, or the MCP tool `firecrawl_models` | `data` |
@@ -90,6 +91,35 @@ When thinking is on, the schema is given in the prompt rather than enforced, bec
 - **The instructions** tell the model to use only the page, and to answer in its language. **Extraction** gives `null`
   for anything the page doesn't state, rather than a guess.
 - **A JSON reply that doesn't parse** is retried once, with the error shown to the model. Then the next model is tried.
+
+## Ask (`/v2/ask`)
+
+For one fact or a yes/no about a page, such as a phone number, a price, opening hours or "do they offer X". The agent
+gets a short answer instead of the whole page: a few hundred characters instead of thousands of tokens.
+
+```sh
+curl -s https://<server>/v2/ask -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d '{
+  "url": "https://example.com/contact",
+  "question": "What is their phone number?"
+}'
+```
+
+```json
+{"success": true,
+ "data": {"answer": "01234 567890", "found": true, "verified": true,
+          "quotes": [{"text": "Call us on 01234 567890", "url": "https://example.com/contact"}]},
+ "frontdoor": {"llm": {"model": "fast", "seconds": 0.4}, "sources": [{"url": "...", "ok": true}]}}
+```
+
+- **`found`:** whether the pages answer the question at all. If they don't, the answer says so, and there are no
+  quotes.
+- **`quotes`:** up to 3 passages the model copied from the pages. **The server checks each one against the page
+  text** (ignoring markdown, spacing, case and dash styles). A quote that isn't really there is removed, with a
+  warning.
+- **`verified`:** true only when the answer is found and at least one quote checked out. An answer that is found but
+  not verified hasn't been backed by the page: treat it with care.
+- **Options:** up to 10 pages (`urls`), plus `model`, `think` and `scrapeOptions`, as for extract. Pages that can't be
+  read are listed in `frontdoor.sources`. If none can be read, the request fails with that page's `failureReason`.
 
 ## Extract (`/v2/extract`)
 

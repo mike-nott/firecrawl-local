@@ -312,7 +312,13 @@ fi
 
 # ------------------------------------------------------------------ build and start
 step "build and start (the first build takes 5-20 minutes)"
-"$DEST/bin/fcl" compose build -q
+# Our own images are always rebuilt (cheap when unchanged). Firecrawl's two are built only when their pinned version
+# isn't on disk yet: their upstream Dockerfiles start from unpinned Docker Hub tags, and every build would ask
+# Docker Hub about them, which counts against its anonymous rate limit.
+BUILD=(frontdoor stealth-browser)
+docker image inspect "local/playwright-service:$PIN_PLAYWRIGHT_SERVICE_TAG" >/dev/null 2>&1 || BUILD+=(playwright-service)
+docker image inspect "local/nuq-postgres:$PIN_NUQ_TAG" >/dev/null 2>&1 || BUILD+=(nuq-postgres)
+"$DEST/bin/fcl" compose build -q "${BUILD[@]}"
 "$DEST/bin/fcl" up --remove-orphans
 # The gateway mounts nginx.conf and the certificate as single files. A new copy is a new file, which a running
 # container never sees (not even on reload), so recreate the gateway whenever either has changed.
