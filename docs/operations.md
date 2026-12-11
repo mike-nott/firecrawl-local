@@ -117,9 +117,10 @@ ssh -i ops_key fcl-ops@<server> ps
 **Good practice for the agent:**
 - Docker restarts containers that crash, but not ones that hang. So restart a service that stays `unhealthy` for
   about 10 minutes, at most once an hour, then alert a person.
-- Check `/stats` with its API key for:
+- Check `/stats` (no key needed) for:
   - the Google session;
-  - paid search spend against the caps;
+  - paid search spend against the caps: alert when `paid.<engine>.warn` turns true (once per engine per month),
+    and `paid.<engine>.by_agent` shows who spent it;
   - whether the language models are up.
 - Alert on disk use above 80%.
 

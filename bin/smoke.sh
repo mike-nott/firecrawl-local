@@ -335,6 +335,9 @@ R=$(api "$BASE/stats")
 echo "$R" | jq -e '.now | (.today | (.requests|type) == "number" and (.ok|type) == "number" and (.cache_hits|type) == "number" and (.median_secs|type) == "number" and (.p95_secs|type) == "number") and (.last_hour | (.requests|type) == "number" and (.median_secs|type) == "number" and (.p95_secs|type) == "number") and (.in_flight|type) == "number"' >/dev/null \
   && pass "/stats now block (today $(echo "$R" | jq -r '.now.today.requests') requests, median $(echo "$R" | jq -r '.now.today.median_secs')s)" || fail "/stats now block" "$(echo "$R" | jq -c .now)"
 echo "$R" | jq -e 'has("updates")' >/dev/null && pass "/stats has updates ($(echo "$R" | jq -r '.updates.result // "none run yet"'))" || fail "/stats has updates"
+echo "$R" | jq -e '(.paid | length) > 0 and all(.paid[]; (.used_pct | type) == "number" and (.warn | type) == "boolean" and (.by_agent | type) == "object" and all(.by_agent[]; (.searches | type) == "number" and (.usd | type) == "number"))' >/dev/null \
+  && pass "/stats paid spend per agent and warn flag ($(echo "$R" | jq -r '[.paid | to_entries[] | "\(.key) \(.value.used_pct)%\(if .value.warn then " WARN" else "" end)"] | join(", ")'))" \
+  || fail "/stats paid spend per agent and warn flag" "$(echo "$R" | jq -c '.paid' | head -c 300)"
 # the updater itself (a local check: --check would query image registries on every smoke run)
 "$ROOT/bin/fcl-update" --help >/dev/null 2>&1 && [ "$("$ROOT/bin/fcl-update" --show-pins | grep -c '^PIN_')" -ge 10 ] && pass "fcl update ready ($(systemctl is-enabled fcl-update.timer 2>/dev/null || echo 'timer not installed'))" || fail "fcl update ready"
 if [ -n "${FC_GLANCES_FROM:-}" ]; then

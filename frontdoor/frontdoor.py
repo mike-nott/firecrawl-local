@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS llm_calls (ts REAL, day TEXT, agent TEXT, feature TEX
   secs REAL, in_tokens INTEGER, out_tokens INTEGER, fell_back INTEGER, reason TEXT);
 CREATE INDEX IF NOT EXISTS llm_calls_day ON llm_calls(day);
 """)
+if "agent" not in [r[1] for r in _db.execute("PRAGMA table_info(paid_usage)")]:
+    _db.execute("ALTER TABLE paid_usage ADD COLUMN agent TEXT")  # rows from before step 18 have none
 BRIDGE = llm.Bridge()
 
 
@@ -775,7 +777,8 @@ def verify_quotes(quotes, pages):
     for q in (quotes or [])[:3]:
         if not isinstance(q, dict) or not str(q.get("text") or "").strip():
             continue
-        parts = [p for p in (norm_text(x).strip(" .\"'") for x in re.split(r"\.\.\.|\u2026", str(q["text"])))
+        # normalise first: an ellipsis inside a quoted markdown link ("[A Light in the ...](url)") must not split the link
+        parts = [p for p in (x.strip(" .\"'") for x in re.split(r"\.\.\.|\u2026", norm_text(str(q["text"]))))
                  if len(p) >= 4]
         order = [q.get("url")] + [u for u in texts if u != q.get("url")]
         hit = next((u for u in order if u in texts and parts and all(p in texts[u] for p in parts)), None)
@@ -921,6 +924,7 @@ GOOGLE_CONSENT = "SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiAo_CmBg"
 KEYS_FILE = os.environ.get("SEARCH_KEYS_FILE", "/secrets/search_keys.env")
 KEY_NAMES = {"parallel": "PARALLEL_SEARCH_API_KEY", "exa": "EXA_API_KEY", "tavily": "TAVILY_API_KEY"}
 PAID_CAP_USD = float(os.environ.get("PAID_CAP_USD", "50"))
+PAID_WARN_PCT = float(os.environ.get("PAID_WARN_PCT") or 80)  # /stats paid.<engine>.warn from this share of the cap
 TAVILY_USD_PER_CREDIT = 0.008  # pay-as-you-go price; the free monthly credits are not subtracted (the count overstates)
 
 
@@ -1242,11 +1246,22 @@ def paid_state(engine):
     return "ok"
 
 
+def paid_by_agent(engine):
+    """This month's spend on one engine per agent, largest first."""
+    rows = db("SELECT COALESCE(agent, '(not recorded)'), COUNT(*), SUM(usd) FROM paid_usage WHERE month=? AND engine=? "
+              "GROUP BY 1 ORDER BY 3 DESC", (month_now(), engine))
+    return {a: {"searches": int(n), "usd": round(float(u or 0), 3)} for a, n, u in rows}
+
+
 def paid_info():
     out = {}
     for e in PAID_ENGINES:
         usd, n = paid_month(e)
-        out[e] = {"month": month_now(), "searches": n, "usd": round(usd, 3), "cap_usd": paid_cap(e), "state": paid_state(e)}
+        cap, state = paid_cap(e), paid_state(e)
+        pct = round(100 * usd / cap, 1) if cap > 0 else 100.0
+        out[e] = {"month": month_now(), "searches": n, "usd": round(usd, 3), "cap_usd": cap, "state": state,
+                  "used_pct": pct, "warn": pct >= PAID_WARN_PCT or state.startswith("monthly cap reached"),
+                  "by_agent": paid_by_agent(e)}
     return out
 
 
@@ -1351,7 +1366,7 @@ def paid_parse(engine, j, n, q=""):
     return out, usd
 
 
-def run_paid(engine, q, country, depth, tbs, inc, exc, deadline, costs):
+def run_paid(engine, q, country, depth, tbs, inc, exc, deadline, costs, agent="unknown"):
     """One call to a paid engine, inside its monthly cap. -> (results, status, 0); fills costs[engine]."""
     gate = GATES[engine]
     cap = paid_cap(engine)
@@ -1368,8 +1383,8 @@ def run_paid(engine, q, country, depth, tbs, inc, exc, deadline, costs):
             return [], f"monthly cap reached ({usd_text(cap)})", 0
         qh = hashlib.sha256(q.encode()).hexdigest()[:16]
         with _db_lock:
-            rowid = _db.execute("INSERT INTO paid_usage VALUES(?,?,?,?,?)",
-                                (time.time(), month_now(), engine, expected, qh)).lastrowid
+            rowid = _db.execute("INSERT INTO paid_usage (ts, month, engine, usd, query_hash, agent) VALUES(?,?,?,?,?,?)",
+                                (time.time(), month_now(), engine, expected, qh, agent)).lastrowid
     left = deadline - time.time() - 2
     if left < 5:
         db("DELETE FROM paid_usage WHERE rowid=?", (rowid,))
@@ -1406,7 +1421,7 @@ def run_paid(engine, q, country, depth, tbs, inc, exc, deadline, costs):
     return results, st, 0
 
 
-def do_search(body, headers, warnings):
+def do_search(body, headers, warnings, agent="unknown"):
     t0 = time.time()
     provider = str(body.pop("provider", "local") or "local").lower()
     engines = body.pop("engines", None)
@@ -1467,7 +1482,7 @@ def do_search(body, headers, warnings):
     from concurrent.futures import ThreadPoolExecutor
     costs = {}
     with ThreadPoolExecutor(len(engines)) as ex:
-        futs = {e: (ex.submit(run_paid, e, q, country, depth, tbs, inc, exc, deadline, costs) if e in PAID_ENGINES
+        futs = {e: (ex.submit(run_paid, e, q, country, depth, tbs, inc, exc, deadline, costs, agent) if e in PAID_ENGINES
                     else ex.submit(run_engine, e, sq, lang, country, depth, tbs, deadline)) for e in engines}
         per = {e: f.result() for e, f in futs.items()}
     meta["engines"] = {e: st for e, (_r, st, _d) in per.items()}
@@ -1689,7 +1704,13 @@ def status_html():
                    f"<th>Median s</th><th>Fallbacks</th></tr>{urows}</table>") if llm_s["models"] else \
         "<p>Language models: none configured (config/models.json).</p>"
     paid = "".join(f"<li>{html.escape(e)}: {p['searches']} searches, ${p['usd']:.2f} of ${p['cap_usd']:.2f} "
-                   f"this month ({html.escape(p['month'])}), {html.escape(p['state'])}</li>" for e, p in s["paid"].items())
+                   f"this month ({html.escape(p['month'])}), {html.escape(p['state'])}"
+                   + (f" <b>(warning: {p['used_pct']:g}% of cap)</b>" if p["warn"] else "") + "</li>"
+                   for e, p in s["paid"].items())
+    arows = "".join(f"<tr><td>{html.escape(a)}</td><td>{html.escape(e)}</td><td>{v['searches']}</td><td>${v['usd']:.3f}</td></tr>"
+                    for e, p in s["paid"].items() for a, v in p["by_agent"].items())
+    paid_agents = (f"<p>Paid search spend by agent this month:</p><table><tr><th>Agent</th><th>Engine</th>"
+                   f"<th>Searches</th><th>Dollars</th></tr>{arows}</table>") if arows else ""
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Firecrawl self-host status</title>
 <style>body{{font:14px system-ui,sans-serif;margin:24px;color:#222}}table{{border-collapse:collapse}}
 td,th{{border:1px solid #ccc;padding:4px 8px;text-align:left}}th{{background:#f3f3f3}}</style></head><body>
@@ -1697,6 +1718,7 @@ td,th{{border:1px solid #ccc;padding:4px 8px;text-align:left}}th{{background:#f3
 {gline}
 {upd_html}
 <p>Paid search engines (list prices; free allowances not subtracted):</p><ul>{paid}</ul>
+{paid_agents}
 {models_html}
 <p>Last {s['days']} days: {t['requests']} requests, {t['ok']} ok, {t['cache_hits']} cache hits,
 about {t['credits_saved']} cloud credits saved.</p>
@@ -1940,7 +1962,7 @@ class Handler(BaseHTTPRequestHandler):
         label = f"{client}/{xagent}" + (f"-via-{via}" if via else "")
         warnings = []
         body = sanitize("/v2/search", args, warnings)
-        http_, j, meta, scraped = do_search(body, {}, warnings)
+        http_, j, meta, scraped = do_search(body, {}, warnings, label)
         ok = bool(j.get("success"))
         record(label, "/v2/search (mcp)", ",".join(meta.get("engines_requested") or []), "ok" if ok else "failed",
                None if ok else j.get("failureReason"), time.time() - t0, meta.get("cached"), 1,
@@ -2168,7 +2190,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(http, j, extra)
             elif path == "/v2/search":
                 body = sanitize(path, body, warnings)
-                http, j, meta, scraped = do_search(body, hdrs, warnings)
+                http, j, meta, scraped = do_search(body, hdrs, warnings, self.agent())
                 ok = bool(j.get("success"))
                 record(self.agent(), path, ",".join(meta.get("engines_requested") or []), "ok" if ok else "failed",
                        None if ok else j.get("failureReason"), time.time() - t0, meta.get("cached"), 1,

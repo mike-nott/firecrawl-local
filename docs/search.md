@@ -160,4 +160,8 @@ limits where offered.
 
 **Where to see the spend:**
 - `frontdoor.paid` in each reply;
-- `/status` and `/stats`.
+- `/status` and `/stats`, for each engine this month: searches, dollars, cap and state, plus:
+  - `used_pct`: the spend as a percentage of the cap;
+  - `warn`: true from `PAID_WARN_PCT` of the cap (default 80%), so monitoring can alert before the engine stops;
+  - `by_agent`: searches and dollars for each agent (client key and agent name), largest first. Searches from before
+    this was recorded show as `(not recorded)`.

@@ -181,6 +181,7 @@ services:
       PAID_CAP_USD_PARALLEL: "${PAID_CAP_USD_PARALLEL:-}"
       PAID_CAP_USD_EXA: "${PAID_CAP_USD_EXA:-}"
       PAID_CAP_USD_TAVILY: "${PAID_CAP_USD_TAVILY:-}"
+      PAID_WARN_PCT: "${PAID_WARN_PCT:-80}"  # /stats paid.<engine>.warn from this share of the cap
       FC_COUNTRY: ${FC_COUNTRY:-gb}
       FC_LANG: ${FC_LANG:-en-GB}
       FC_SEARCH_ENGINES: ${FC_SEARCH_ENGINES:-google,bing}

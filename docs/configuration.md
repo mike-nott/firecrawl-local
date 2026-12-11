@@ -44,6 +44,7 @@ All settings live in one file, `config/firecrawl.env`. Start from `config/firecr
 | `BING_GAP_S` | `2` | The same for Bing. |
 | `PAID_CAP_USD` | `50` | The monthly cap, in US dollars, for each paid engine (Parallel, Exa, Tavily), counted at list price. |
 | `PAID_CAP_USD_PARALLEL`, `_EXA`, `_TAVILY` | (empty) | A different cap for one engine. |
+| `PAID_WARN_PCT` | `80` | The share of a cap, in per cent, at which `/stats` sets `paid.<engine>.warn` to true. |
 
 The paid engines' keys go in `/opt/firecrawl/secrets/search_keys.env` on the server, not here. See [search.md](search.md).
 
