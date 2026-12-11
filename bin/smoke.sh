@@ -134,7 +134,8 @@ N=$(echo "$R" | jq '.links | length'); FB=$(echo "$R" | jq -r '.frontdoor.fallba
 [ "$(code -H "Authorization: Bearer $KEY" "$BASE/stats")" = 200 ] && pass "/stats with key" || fail "/stats with key"
 B=$(printf '%s:%s' "$CLIENT" "$KEY" | base64 -w0)
 [ "$(code -H "Authorization: Basic $B" "$BASE/status")" = 200 ] && pass "/status with Basic auth" || fail "/status with Basic auth"
-[ "$(code "$BASE/status")" = 401 ] && [ "$(code "$BASE/stats")" = 401 ] && pass "/status and /stats refuse no key" || fail "/status and /stats refuse no key"
+[ "$(code "$BASE/status")" = 200 ] && [ "$(code "$BASE/stats")" = 200 ] && [ "$(code "$BASE/v2/models")" = 200 ] && pass "/stats, /status and /v2/models answer without a key (read-only)" || fail "read-only status without a key"
+[ "$(code "$BASE/v2/scrape" -X POST -H 'content-type: application/json' -d '{"url":"https://example.com"}')" = 401 ] && [ "$(code "$BASE/v2/search" -X POST -H 'content-type: application/json' -d '{"query":"x"}')" = 401 ] && pass "scrape and search still need a key" || fail "scrape and search still need a key"
 O=$(pw "require('dns').lookup('frontdoor',(e,a)=>console.log(e?'NORESOLVE':'RESOLVED '+a))")
 echo "$O" | grep -q NORESOLVE && pass "browser container cannot resolve frontdoor" || fail "browser container cannot resolve frontdoor" "$O"
 O=$(sb "import socket

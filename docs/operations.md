@@ -23,11 +23,11 @@ After a reboot:
 
 ## Host stats for a dashboard (Glances)
 
-Set `FC_GLANCES_FROM` to the address of your dashboard (comma-separated for several) and re-run `install.sh`. It
-then runs [Glances](https://github.com/nicolargo/glances) 4.5 (API v4) on `FC_LAN_IP:61208`, in REST mode only (no
-web page):
+Set `FC_GLANCES_FROM` to the addresses or ranges that may read it, for example your LAN and tailnet:
+`192.0.2.0/24,100.64.0.0/10`. Then re-run `install.sh`. It runs [Glances](https://github.com/nicolargo/glances) 4.5
+(API v4) on port 61208, in REST mode only (no web page):
 - **How it runs:** as an unprivileged `glances` user, under systemd, and it starts at boot.
-- **Who can read it:** ufw lets in only the listed addresses.
+- **Who can read it:** ufw lets in only the listed ranges. Containers are never allowed.
 - **Useful endpoints:** `/api/4/quicklook` (CPU, RAM), `/api/4/fs` (disks; everything lives on `/`) and `/api/4/mem`.
 - **What it doesn't serve:** process lists and container details. The API has no login, and command lines can carry
   things that shouldn't leave the server.

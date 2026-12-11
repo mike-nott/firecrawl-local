@@ -137,8 +137,9 @@ In crawls, batch scrapes and search `scrapeOptions`, the AI formats are removed 
 | Path | Auth | What |
 |---|---|---|
 | `/healthz` | none | `{"ok": true}` when the gateway is up |
-| `/status` | Bearer, or Basic (user: the key's client name; password: the key) | An HTML page: requests and success by day and agent, failure reasons, cache hits, the Google session, and paid-engine spend this month |
-| `/stats` | Bearer | The same as JSON (last 30 days) |
+| `/status` | none (read-only; a key is accepted) | An HTML page: requests and success by day and agent, failure reasons, cache hits, the Google session, and paid-engine spend this month |
+| `/stats` | none (read-only; a key is accepted) | The same as JSON (last 30 days) |
+| `/v2/models` | none (read-only) | The language models and whether each is up ([llm.md](llm.md)) |
 
 `/stats` also has `now`: totals across every agent and endpoint, for dashboards:
 
@@ -153,4 +154,5 @@ In crawls, batch scrapes and search `scrapeOptions`, the AI formats are removed 
 - **"today"** is the UTC day, like the rows in `by_day_agent`.
 - **`in_flight`** counts the requests being worked on right now, including extract jobs.
 
-`/status` works in a browser: it asks for a user name and password.
+These read-only pages need no key: only your own network (LAN and tailnet) can reach the server. Everything that
+does work (scrape, search, crawl, map, extract, classify, MCP) needs a key.

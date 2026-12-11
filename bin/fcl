@@ -41,7 +41,6 @@ key_add() {
   { cat "$MAP"; printf '"Bearer %s" %s;\n"Basic %s" %s;\n' "$key" "$client" "$b64" "$client"; } | write_map
   echo "API key for '$client' (shown once; store it in a password manager or your Keychain):"
   echo "  $key"
-  echo "Status page login: user '$client', password: the key."
 }
 
 key_list() { [ -r "$MAP" ] && sed -nE 's/^"Bearer [^"]+" "?([^";]+)"?;$/\1/p' "$MAP" | sort -u || true; }
@@ -72,7 +71,7 @@ status() {
     local ts; ts=$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//')
     [ -n "$ts" ] && echo "API and MCP (Tailscale):  https://$ts"
   fi
-  echo "Status page:  /status (user: client name, password: its key)"
+  echo "Status page:  /status and /stats (no key needed from your own network)"
   echo "Clients with keys: $(key_list | tr '\n' ' ')"
 }
 

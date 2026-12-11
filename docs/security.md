@@ -10,8 +10,11 @@ hostile, and keeps the browser away from everything except the public internet.
 - **Port 443** is the gateway (nginx). The firewall drops new connections to it from outside `FC_LAN_CIDR`.
 - **Port 5900** (VNC) is published only while `fcl google-signin` runs, with a new password each time.
 - **SSH** is key-only and LAN-only, for one user, if hardening is on.
-- **Every request needs an API key,** checked by the gateway before anything else sees it. Only `/healthz` is open.
-  `/admin` and the queue dashboard are never exposed.
+- **An API key is needed for everything that does work** (scrape, search, crawl, map, extract, classify, MCP), checked
+  by the gateway before anything else sees it: those drive the browser and can spend paid-engine money.
+- **Read-only status is open** to anyone who can reach the server, which means your own LAN and tailnet only:
+  `/healthz`, `/stats`, `/status` and `/v2/models`. Locking your own dashboards away from your own machines adds
+  nothing. `/admin` and the queue dashboard are never exposed.
 
 ## Keys and certificates
 

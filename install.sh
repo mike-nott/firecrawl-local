@@ -256,7 +256,7 @@ User=glances
 Group=glances
 Environment=HOME=/tmp
 # process names and command lines, and container details, stay off the network
-ExecStart=/opt/glances/bin/glances -w --disable-webui -B $FC_LAN_IP -p 61208 --disable-plugin processlist,containers
+ExecStart=/opt/glances/bin/glances -w --disable-webui -B 0.0.0.0 -p 61208 --disable-plugin processlist,containers
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -275,7 +275,7 @@ UNIT
     [[ "$WANT" == *" $a "* ]] || ufw delete allow from "$a" to any port 61208 proto tcp >/dev/null
   done
   for a in $WANT; do ufw allow from "$a" to any port 61208 proto tcp comment 'Glances host stats' >/dev/null; done
-  echo "  Glances $GLANCES_VERSION on $FC_LAN_IP:61208, open to:$WANT"
+  echo "  Glances $GLANCES_VERSION on port 61208, open to:$WANT (ufw denies everything else, containers included)"
 else
   if [ -f /etc/systemd/system/glances.service ]; then
     systemctl disable --now glances >/dev/null 2>&1 || true
@@ -295,6 +295,13 @@ fi
 step "build and start (the first build takes 5-20 minutes)"
 "$DEST/bin/fcl" compose build -q
 "$DEST/bin/fcl" up --remove-orphans
+# The gateway mounts nginx.conf and the certificate as single files. A new copy is a new file, which a running
+# container never sees (not even on reload), so recreate the gateway whenever either has changed.
+GW_SUM=$(cat "$DEST/gateway/nginx.conf" "$DEST/tls/server.crt" | sha256sum | cut -c1-16)
+if [ "$(cat "$DEST/.gateway.sum" 2>/dev/null)" != "$GW_SUM" ]; then
+  "$DEST/bin/fcl" compose up -d --force-recreate --no-deps gateway
+  echo "$GW_SUM" > "$DEST/.gateway.sum"
+fi
 printf '  waiting for the services to be healthy'
 for _ in $(seq 1 60); do
   bad=$("$DEST/bin/fcl" compose ps --format '{{.Service}} {{.Health}}' | awk '$2 != "" && $2 != "healthy"' | wc -l)
