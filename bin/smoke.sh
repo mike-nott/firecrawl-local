@@ -149,6 +149,7 @@ P0=$(paid_rows)
 R=$(api "$BASE/v2/search" -d '{"query":"firecrawl web scraping api","limit":10,"maxAge":0}')
 P1=$(paid_rows)
 echo "$R" | jq -e '.frontdoor.paid == null' >/dev/null && [ "$P0" = "$P1" ] && pass "default search uses no paid engine" || fail "default search uses no paid engine" "paid rows $P0 -> $P1, $(echo "$R" | jq -c .frontdoor.paid)"
+[ "$(echo "$R" | jq -r .frontdoor.language)" = "en (international)" ] && pass "default search is international" || fail "default search is international" "$(echo "$R" | jq -r .frontdoor.language)"
 for e in google bing; do has_engine $e || continue; info "engine $e: $(echo "$R" | jq -r ".frontdoor.engines.$e // \"missing\"") ($(echo "$R" | jq -r ".frontdoor.counts.$e // 0") results)"; done
 if has_engine google; then
   info "Google session: $(echo "$R" | jq -r '.frontdoor.google.session // "missing"'), unresolved $(echo "$R" | jq -r '.frontdoor.google.unresolved // "?"')"
@@ -174,6 +175,8 @@ if has_engine google && has_engine bing; then
 fi
 R=$(api "$BASE/v2/search" -d '{"query":"Wärmepumpe Förderung","lang":"de","country":"de","limit":5,"maxAge":0,"engines":["'"$FREE1"'"]}')
 [ "$(echo "$R" | jq -r .frontdoor.language)" = de-DE ] && [ "$(echo "$R" | jq '.data.web | length')" -ge 1 ] && pass "lang/country de-DE ($FREE1)" || fail "lang/country de-DE" "$(echo "$R" | jq -c .frontdoor)"
+R=$(api "$BASE/v2/search" -d '{"query":"electricity price cap","country":"gb","limit":5,"engines":["'"$FREE1"'"]}')
+[ "$(echo "$R" | jq -r .frontdoor.language)" = en-GB ] && [ "$(echo "$R" | jq '.data.web | length')" -ge 1 ] && pass "country gb gives en-GB ($FREE1)" || fail "country gb gives en-GB" "$(echo "$R" | jq -c .frontdoor)"
 R=$(api "$BASE/v2/search" -d '{"query":"history of the bicycle","depth":2,"limit":40,"maxAge":0,"engines":["'"$FREE1"'"]}')
 N=$(echo "$R" | jq '.data.web | length'); [ "${N:-0}" -gt 10 ] && pass "depth 2 returns more than 10 ($N)" || fail "depth 2 returns more than 10 ($N)" "$(echo "$R" | jq -c .frontdoor)"
 R=$(api "$BASE/v2/search" -d '{"query":"example domain iana","limit":3,"maxAge":0,"engines":["'"$FREE1"'"],"scrapeOptions":{"formats":["markdown"]}}')

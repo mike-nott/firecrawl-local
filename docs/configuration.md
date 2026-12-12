@@ -32,8 +32,9 @@ All settings live in one file, `config/firecrawl.env`. Start from `config/firecr
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `FC_COUNTRY` | `gb` | Where the server's IP address is. It sets the default search region, and the note agents get that sites choosing content by IP will show this country's version. |
-| `FC_LANG` | `en-GB` | The default language for searches and for the browser. A request can ask for another (`lang`/`country` for search, `location` for scrapes). |
+| `FC_COUNTRY` | `gb` | Where the server's IP address is: the note agents get that sites choosing content by IP will show this country's version. |
+| `FC_SEARCH_COUNTRY` | (empty) | Empty: searches are international (English) unless a request passes `country`/`lang`. Set a country (e.g. `gb`) to make it the default. |
+| `FC_LANG` | `en-GB` | The browser's default language for scraping. A scrape can ask for another with `location`. Searches don't use it. |
 
 ## Search
 

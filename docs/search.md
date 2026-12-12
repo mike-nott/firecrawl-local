@@ -15,10 +15,19 @@ On top of Firecrawl's own search options:
 |---|---|
 | `engines` | `["google"]`, `["bing"]` or both (the default: `FC_SEARCH_ENGINES`). Paid: `"parallel"`, `"exa"`, `"tavily"`. `["all"]` uses every engine that's on and has a key. |
 | `depth` | 1 to 3 result pages per engine. Use 2 or 3 when collecting data. |
-| `lang`, `country` | Language and region, e.g. `"de"`, `"de"`. Default: the server's `FC_LANG` and `FC_COUNTRY`. |
+| `lang`, `country` | Language and region, e.g. `"de"`, `"de"`. Default: international (English), or `FC_SEARCH_COUNTRY` if set (see "Region" below). |
 | `tbs` | Time filter: `qdr:h`, `qdr:d`, `qdr:w`, `qdr:m` or `qdr:y`. |
 | `includeDomains`, `excludeDomains` | Keep or drop results by domain. |
 | `scrapeOptions` | Scrape each result too, through the normal scrape path (with its failure reasons). |
+
+**Region:** searches are international (English) unless the request says otherwise. There is no truly global setting
+on Google or Bing, and leaving the region out makes them guess from the server's IP, so "international" means
+English with the engines' US market; paid engines get no country at all.
+- Pass `country` (e.g. `"gb"`, `"de"`) when results should be local: businesses, prices, laws, regulations,
+  availability. `lang` follows the country unless you give it.
+- `lang` alone (e.g. `"de"`) searches in that language and its usual country; `"en-GB"` means English in the UK.
+- `frontdoor.language` shows what was used, e.g. `en (international)` or `de-DE`.
+- `FC_SEARCH_COUNTRY` on the server makes a country the default for searches that don't pass one.
 
 **The reply's `frontdoor` object:**
 - `engines`: each engine's status (`ok`, `timeout`, `paused until HH:MM UTC`, `monthly cap reached`, ...);

@@ -22,8 +22,9 @@ SELF-HOSTED SERVER NOTES (these override anything above that conflicts):
   per request; prefer it.
 - Available here: firecrawl_scrape, firecrawl_map, firecrawl_crawl, firecrawl_check_crawl_status, firecrawl_search.
 - firecrawl_search searches @FREE@ through a real browser on this server, free, about 5-10 seconds a search.
-  Results are merged; each result lists which engines found it. Default language/region @LANG@; pass lang (e.g. "de")
-  and country (e.g. "de") to change it. For collecting data (more results), pass depth: 2 or 3 (pages per engine).
+  Results are merged; each result lists which engines found it. Results are international (English) by default. When
+  the question is about a place (local businesses, prices, laws, regulations, availability), pass country (e.g. "gb",
+  "de") and, for another language, lang (e.g. "de"). For collecting data (more results), pass depth: 2 or 3.
   You can limit engines, e.g. engines: ["@FIRST@"]. On failureReason search_providers_empty, or an engine shown as
   paused or captcha in frontdoor.engines, rephrase once, then use your normal web search tool.
   Image search: sources: ["images"] (Bing; add engines: ["google"] for Google) returns data.images with the full-size
@@ -166,10 +167,11 @@ def fmt_name(f):
 # Scrape options are turned into two ordinary headers, the only channel Firecrawl passes to the browser (and what its
 # plain-fetch fallback sends): User-Agent (which identity) and Accept-Language (language and region). The browser
 # builds a matching identity from them; without either, scraping is unchanged.
-# Region of this server: the default language and region for searches and the country its IP address is in.
+# Region of this server: the country its IP address is in and the browser's language. Searches don't use them: they are
+# international (English, US market) unless a request passes country/lang, or FC_SEARCH_COUNTRY is set.
 FC_COUNTRY = (os.environ.get("FC_COUNTRY") or "gb").strip().lower()[:2]
+FC_SEARCH_COUNTRY = (os.environ.get("FC_SEARCH_COUNTRY") or "").strip().lower()[:2].replace("uk", "gb")
 FC_LANG = (os.environ.get("FC_LANG") or "en-GB").strip()
-FC_LANG_BASE = FC_LANG.split("-")[0].lower()
 COUNTRY_NAMES = {"gb": "the UK", "uk": "the UK", "us": "the US", "ie": "Ireland", "au": "Australia", "ca": "Canada",
                  "nz": "New Zealand", "de": "Germany", "at": "Austria", "ch": "Switzerland", "fr": "France",
                  "be": "Belgium", "nl": "the Netherlands", "es": "Spain", "pt": "Portugal", "it": "Italy",
@@ -1396,15 +1398,15 @@ def paid_request(engine, q, country, n, tbs, inc, exc):
     key = PAID_KEYS[engine]
     after = (datetime.now(timezone.utc) - timedelta(days=TBS_DAYS[tbs])).date().isoformat() if tbs else None
     if engine == "parallel":
-        adv = {"max_results": n, "location": country.upper()}
+        adv = {"max_results": n, **({"location": country.upper()} if country else {})}
         sp = {k: v for k, v in (("include_domains", inc), ("exclude_domains", exc), ("after_date", after)) if v}
         if sp:
             adv["source_policy"] = sp
         return ("https://api.parallel.ai/v1/search",
                 {"objective": q, "search_queries": [q], "mode": "fast", "advanced_settings": adv}, {"x-api-key": key})
     if engine == "exa":
-        b = {"query": q, "type": "auto", "numResults": n, "userLocation": country.upper(),
-             "contents": {"highlights": True}}
+        b = {"query": q, "type": "auto", "numResults": n, "contents": {"highlights": True},
+             **({"userLocation": country.upper()} if country else {})}
         if inc:
             b["includeDomains"] = inc
         if exc:
@@ -1511,6 +1513,33 @@ def run_paid(engine, q, country, depth, tbs, inc, exc, deadline, costs, agent="u
     return results, st, 0
 
 
+LANG_COUNTRY = {"ja": "jp", "sv": "se", "da": "dk", "nb": "no", "nn": "no", "cs": "cz", "el": "gr", "ko": "kr",
+                "zh": "cn", "uk": "ua", "he": "il", "ar": "sa", "vi": "vn", "hi": "in", "ms": "my", "et": "ee",
+                "sl": "si", "sr": "rs", "ga": "ie", "fa": "ir", "ur": "pk", "bn": "bd"}
+
+
+def search_region(lang_req, country_req):
+    """-> (lang, country); country "" means international (English). A country given (or the region in a lang such as
+    "en-GB") wins; a non-English lang alone means its usual country; otherwise FC_SEARCH_COUNTRY, if set and its
+    language matches; otherwise international."""
+    lang_in = str(lang_req or "").strip().lower().replace("_", "-")
+    reg = ""
+    if "-" in lang_in:
+        lang_in, reg = lang_in.split("-", 1)
+        reg = reg[:2] if re.fullmatch(r"[a-z]{2}", reg[:2]) else ""
+    lang_in = lang_in if re.fullmatch(r"[a-z]{2,3}", lang_in) else ""
+    ctry = str(country_req or "").strip().lower()[:2]
+    ctry = (ctry if re.fullmatch(r"[a-z]{2}", ctry) else "") or reg
+    if not ctry and FC_SEARCH_COUNTRY and lang_in in ("", COUNTRY_LANG.get(FC_SEARCH_COUNTRY, "en").split("-")[0]):
+        ctry = FC_SEARCH_COUNTRY
+    ctry = "gb" if ctry == "uk" else ctry
+    if ctry:
+        return lang_in or COUNTRY_LANG.get(ctry, "en").split("-")[0].lower(), ctry
+    if lang_in and lang_in != "en":
+        return lang_in, LANG_COUNTRY.get(lang_in, lang_in)[:2]
+    return "en", ""
+
+
 def do_search(body, headers, warnings, agent="unknown"):
     t0 = time.time()
     provider = str(body.pop("provider", "local") or "local").lower()
@@ -1555,9 +1584,9 @@ def do_search(body, headers, warnings, agent="unknown"):
     if not q:
         return 400, {"success": False, "failureReason": "other", "error": "query is required", "frontdoor": meta}, meta, 0
     limit = max(1, min(100, int(body.get("limit") or 10)))
-    lang = str(body.get("lang") or FC_LANG_BASE).strip().lower()[:5]
-    country = str(body.get("country") or (FC_COUNTRY if lang == FC_LANG_BASE else lang)).strip().lower()[:2]
-    meta["language"] = f"{lang}-{country.upper()}"
+    lang, country = search_region(body.get("lang"), body.get("country"))
+    meta["language"] = f"{lang}-{country.upper()}" if country else "en (international)"
+    eng_country = country or "us"  # international: the engines' US market; paid engines get no country at all
     if body.get("location"):
         warnings.append("location is not supported; use lang and country")
     tbs = str(body.get("tbs") or "").lower() or None
@@ -1589,8 +1618,8 @@ def do_search(body, headers, warnings, agent="unknown"):
     costs = {}
     with ThreadPoolExecutor(len(engines) + len(img_engines)) as ex:
         futs = {e: (ex.submit(run_paid, e, q, country, depth, tbs, inc, exc, deadline, costs, agent) if e in PAID_ENGINES
-                    else ex.submit(run_engine, e, sq, lang, country, depth, tbs, deadline)) for e in engines}
-        ifuts = {e: ex.submit(run_engine, e, sq, lang, country, 1, None, deadline, "images") for e in img_engines}
+                    else ex.submit(run_engine, e, sq, lang, eng_country, depth, tbs, deadline)) for e in engines}
+        ifuts = {e: ex.submit(run_engine, e, sq, lang, eng_country, 1, None, deadline, "images") for e in img_engines}
         per = {e: f.result() for e, f in futs.items()}
         iper = {e: f.result() for e, f in ifuts.items()}
     meta["engines"] = {e: st for e, (_r, st, _d) in per.items()}
@@ -1940,7 +1969,7 @@ def local_instructions():
     paid_txt = (PAID_INSTRUCTIONS.replace("@PAIDLIST@", ", ".join(f'"{e}"' for e in paid))
                 .replace("@PAIDFIRST@", paid[0]) if paid else "")
     return (LOCAL_INSTRUCTIONS.replace("@FREE@", " and ".join(e.capitalize() for e in free) or "no free engines")
-            .replace("@FIRST@", free[0] if free else "bing").replace("@LANG@", FC_LANG)
+            .replace("@FIRST@", free[0] if free else "bing")
             .replace("@IPC@", IP_COUNTRY).replace("@PAID@", paid_txt).replace("@AI@", ai_instructions()))
 
 
@@ -2045,7 +2074,8 @@ def rewrite_rpc(obj, kind):
                                                    + "'all' = every engine, for data-collection campaigns."}
                 t["description"] = (f"Searches {' and '.join(e.capitalize() for e in free) or 'the configured engines'} "
                                     "through a real browser on this self-hosted server, free, merged results (each lists "
-                                    f"which engines found it). Default {FC_LANG}; set lang and country to change. Extra "
+                                    "which engines found it). International (English) by default: pass country (e.g. 'gb') and lang when results "
+                                    "should be local (businesses, prices, laws). Extra "
                                     "arguments accepted here: depth (1-3 result pages per engine; use 2-3 when collecting "
                                     f"data) and engines ({free} by default"
                                     + (f"; paid: {', '.join(repr(e) for e in paid)}; paid results carry an 'excerpt' of "
