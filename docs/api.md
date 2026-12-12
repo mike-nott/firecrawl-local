@@ -106,8 +106,9 @@ home page's links itself and returns those instead (`frontdoor.fallback: "link_c
 
 ## Search (`/v2/search`)
 
-Search is answered by the front door: Google and Bing rendered in the browser, plus optional paid engines. The
-options and results are in [search.md](search.md).
+Search is answered by the front door: Google and Bing rendered in the browser, plus optional paid engines.
+`sources: ["images"]` searches images (results in `data.images`). The options and results are in
+[search.md](search.md).
 
 ## Crawl and batch scrape
 

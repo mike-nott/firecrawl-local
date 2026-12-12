@@ -180,6 +180,13 @@ R=$(api "$BASE/v2/search" -d '{"query":"example domain iana","limit":3,"maxAge":
 echo "$R" | jq -e '[.data.web[] | select((.markdown // "") | length > 100)] | length >= 1' >/dev/null && pass "search with scrapeOptions returns markdown" || fail "search with scrapeOptions" "$(echo "$R" | jq -c '[.data.web[]? | {u:.url,f:.failureReason}]' | head -c 300)"
 R=$(api "$BASE/v2/search" -d '{"query":"history of the bicycle","limit":3,"engines":["'"$FREE1"'","nosuch"]}')
 echo "$R" | jq -e '.frontdoor.warnings | index("unknown engine '"'"'nosuch'"'"' ignored")' >/dev/null && pass "unknown engine gives a warning" || fail "unknown engine gives a warning" "$(echo "$R" | jq -c .frontdoor.warnings)"
+if has_engine bing; then
+  R=$(api "$BASE/v2/search" -d '{"query":"red squirrel","sources":["images"],"limit":20,"maxAge":0}')
+  echo "$R" | jq -e '(.data.web == null) and (.data.images | length) >= 10 and all(.data.images[]; (.imageUrl | test("^https?://")) and (.url | test("^https?://")) and (.imageWidth | type) == "number" and (.imageHeight | type) == "number")' >/dev/null \
+    && pass "image search (Bing): $(echo "$R" | jq '.data.images | length') images with full-size URL, size and page" || fail "image search (Bing)" "$(echo "$R" | jq -c '{f: .frontdoor.images, w: .frontdoor.warnings, e: .error}' | head -c 300)"
+  R=$(api "$BASE/v2/search" -d '{"query":"red squirrel","sources":["web","images"],"limit":5,"engines":["bing"]}')
+  echo "$R" | jq -e '(.data.web | length) >= 1 and (.data.images | length) >= 1' >/dev/null && pass "web and image search together" || fail "web and image search together" "$(echo "$R" | jq -c '{n: (.data | map_values(length)), w: .frontdoor.warnings}' | head -c 300)"
+fi
 
 echo "== paid search (fixed queries, cached for a day, so repeat runs cost nothing)"
 PAID=""
@@ -239,6 +246,10 @@ echo "$R" | jq -e --argjson w "$WANT" '.result.tools[] | select(.name == "firecr
 echo "$R" | jq -e '.result.tools[] | select(.name == "firecrawl_scrape") | .inputSchema.properties.identity.enum | index("googlebot") and index("iphone")' >/dev/null && pass "MCP scrape lists the identities" || fail "MCP scrape identity enum"
 R=$(mcp '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"firecrawl_search","arguments":{"query":"firecrawl web scraping","limit":5,"engines":["'"$FREE1"'"]}}}')
 echo "$R" | jq -e '(.result.content[0].text | test("firecrawl")) and (.result.isError != true)' >/dev/null && pass "MCP search" || fail "MCP search" "$(echo "$R" | head -c 200)"
+if has_engine bing; then
+  R=$(mcp '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"firecrawl_search","arguments":{"query":"red squirrel","sources":["images"],"limit":5}}}')
+  echo "$R" | jq -e '(.result.content[0].text | fromjson | (.images | length) >= 1 and (.images[0].imageUrl | test("^https?://")))' >/dev/null && pass "MCP image search" || fail "MCP image search" "$(echo "$R" | head -c 300)"
+fi
 R=$(mcp '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"firecrawl_scrape","arguments":{"url":"https://httpbin.org/headers","formats":["rawHtml"],"maxAge":0,"identity":"bingbot"}}}')
 echo "$R" | jq -e '(.result.content[0].text | test("bingbot/2.0")) and (.result.isError != true)' >/dev/null && pass "MCP scrape with identity" || fail "MCP scrape with identity" "$(echo "$R" | head -c 200)"
 R=$(mcp '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"firecrawl_scrape","arguments":{"url":"https://example.com","formats":["markdown"],"maxAge":0}}}')

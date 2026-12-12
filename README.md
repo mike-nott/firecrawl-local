@@ -36,7 +36,7 @@ Server (Ubuntu 24.04, Docker)
   whether to retry, fix the URL or use a cloud scraper.
 - **Web search** through Google and Bing, rendered in the browser, merged and labelled by engine. Google works
   anonymously, or faster with a signed-in spare account. Parallel, Exa and Tavily can be added per request, with a
-  monthly cap each.
+  monthly cap each. Image search returns full-size image URLs with their size and the page they're on.
 - **Identities:** look like a phone, another country's visitor, Googlebot or Bingbot, per request.
 - **Your own language models** for Firecrawl's AI features: JSON extraction, summaries, questions, `/v2/extract`, and
   classification with probabilities. **Ask** gives an agent a short answer with quotes the server has checked against
@@ -76,7 +76,7 @@ API key, builds and starts everything, and runs the smoke test. Then connect you
 | [docs/configuration.md](docs/configuration.md) | Every setting in `config/firecrawl.env` |
 | [docs/mcp.md](docs/mcp.md) | Connecting Claude Code, Claude Desktop, Codex and other MCP clients; agent rules |
 | [docs/api.md](docs/api.md) | What the front door adds to the Firecrawl API: failure reasons, cache, identities, `/status` |
-| [docs/search.md](docs/search.md) | Google (anonymous or signed in), Bing and the paid engines |
+| [docs/search.md](docs/search.md) | Google (anonymous or signed in), Bing, the paid engines and image search |
 | [docs/llm.md](docs/llm.md) | Your own language models: extraction, summaries, questions, classification |
 | [docs/security.md](docs/security.md) | Networks, firewall, keys and certificates |
 | [docs/tailscale.md](docs/tailscale.md) | Remote access over Tailscale |
@@ -103,7 +103,7 @@ In daily use on a home server since December 2026, by AI agents and data pipelin
 
 **Works:**
 - scrape, map and crawl;
-- search (Google, Bing, and the Parallel, Exa and Tavily paid engines);
+- search (Google, Bing, and the Parallel, Exa and Tavily paid engines), and image search (Bing and Google);
 - identities;
 - the AI features with your own models;
 - MCP for Claude Code, Claude Desktop and Codex;
@@ -116,7 +116,7 @@ Each change is checked with the smoke test and a fixed benchmark ([docs/benchmar
 **Not yet:**
 - proxies: every request goes out from your own IP address, so sites that pick content by country show your
   country's version;
-- image and news search;
+- news search;
 - AI formats inside crawls and batch scrapes (use a single scrape or `/v2/extract`).
 
 ## Credits

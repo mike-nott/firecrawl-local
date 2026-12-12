@@ -15,7 +15,7 @@ client ── stdio ── firecrawl-local-mcp (on your computer) ── HTTPS +
 - **The front door** relays `/mcp` to the official `firecrawl-mcp` server, which runs in its own container with no key of its own.
   - **Per-agent tokens:** each agent gets an internal `fc-mcp-` token, made from its key's client name and its agent name. When the MCP server calls back into the API, the front door knows which agent it is, so `/status` shows usage per agent. The real API key never reaches the MCP container.
   - **The tool list is cut to what works locally:** `firecrawl_scrape`, `firecrawl_map`, `firecrawl_crawl`, `firecrawl_check_crawl_status` and `firecrawl_search`. Calls to cloud-only tools are refused.
-  - **Extra arguments:** `firecrawl_scrape` accepts `identity` and `userAgent`, and `model` and `think` for its `summary` format; `firecrawl_search` accepts `engines` and `depth`. The front door answers search itself ([search.md](search.md)).
+  - **Extra arguments:** `firecrawl_scrape` accepts `identity` and `userAgent`, and `model` and `think` for its `summary` format; `firecrawl_search` accepts `engines` and `depth`, and `sources: ["images"]` for image search. The front door answers search itself ([search.md](search.md)).
   - **AI tools,** answered by the front door itself when language models are configured ([llm.md](llm.md)):
     - `firecrawl_ask`: a short answer to one question about 1-10 pages, with quotes the server checks against the
       page, instead of the whole page;

@@ -27,7 +27,37 @@ On top of Firecrawl's own search options:
 - `paid`: the cost of this search and the month so far;
 - `warnings`.
 
-Results are cached for 24 hours (`maxAge: 0` searches again). Image and news search aren't supported.
+Results are cached for 24 hours (`maxAge: 0` searches again). News search isn't supported.
+
+## Image search
+
+`sources: ["images"]` searches images instead of web pages; `sources: ["web", "images"]` returns both.
+
+```bash
+curl -s https://<server>/v2/search -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"query": "red squirrel", "sources": ["images"], "limit": 20}'
+```
+
+**The reply** follows Firecrawl's own format, in `data.images`. Each image has:
+- `imageUrl`: the full-size original on the site that hosts it, not the engine's thumbnail;
+- `imageWidth` and `imageHeight`;
+- `url`: the page the image appears on, and `title`, that page's title;
+- `engines` and `position`, as for web results, and `thumbnailUrl`: the engine's small copy.
+
+**Engines:**
+- Bing by default: up to 35 images a search.
+- Google when named: `engines: ["google"]` or `["bing", "google"]`, up to 100 images. Google is left out by default
+  because its slower pace and pauses are better kept for web search.
+- With both, images are merged by file (ignoring resize parameters), and those found by both rank higher.
+- Paid engines don't search images.
+
+**Limits:**
+- One results page per engine: Bing and Google ignore paging and date filters for a fresh visitor, so `depth` and
+  `tbs` apply to web results only (with a warning).
+- `includeDomains` and `excludeDomains` filter on the domain of the page the image is on.
+- Facebook and Instagram images that Google lists through crawler-only links are left out: those links don't serve
+  the image to anyone but a search engine.
+- `frontdoor.images` has each image engine's status and count; `frontdoor.engines` stays for web search.
 
 ## Pacing and pauses
 

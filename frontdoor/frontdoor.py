@@ -26,6 +26,8 @@ SELF-HOSTED SERVER NOTES (these override anything above that conflicts):
   and country (e.g. "de") to change it. For collecting data (more results), pass depth: 2 or 3 (pages per engine).
   You can limit engines, e.g. engines: ["@FIRST@"]. On failureReason search_providers_empty, or an engine shown as
   paused or captcha in frontdoor.engines, rephrase once, then use your normal web search tool.
+  Image search: sources: ["images"] (Bing; add engines: ["google"] for Google) returns data.images with the full-size
+  imageUrl, its size and the page it is on; ["web", "images"] returns both.
 @PAID@- Scraping identity: firecrawl_scrape accepts identity (windows-firefox, mac-firefox, linux-firefox, mobile, iphone,
   pixel, googlebot, googlebot-mobile, bingbot), mobile: true, userAgent and location {country, languages} (language,
   region and time zone; e.g. {"country": "de"}). The IP stays in @IPC@, so sites that choose content by IP still show
@@ -1119,8 +1121,89 @@ def engine_url(engine, q, lang, country, page, tbs):
     return "https://www.bing.com/search?" + urllib.parse.urlencode(params)
 
 
-def run_engine(engine, q, lang, country, depth, tbs, deadline):
-    """-> (ranked list of (url, title, snippet), status, results dropped without a real URL)"""
+IMAGE_ENGINES = ("bing", "google")  # image search; Bing by default, Google only when named
+# Image links that serve the picture only to search engines' crawlers (Google lists Facebook and Instagram posts this way)
+CRAWLER_ONLY_IMAGE_HOSTS = {"lookaside.fbsbx.com", "lookaside.instagram.com"}
+
+
+def image_url(engine, q, lang, country):
+    """One results page per search: both engines ignore paging and date filters for a fresh visitor (checked 12 Dec 2026)."""
+    if engine == "google":
+        return "https://www.google.com/search?" + urllib.parse.urlencode({"q": q, "udm": 2, "hl": lang, "gl": country.lower()})
+    mk = f"{lang}-{country.upper()}"
+    return "https://www.bing.com/images/search?" + urllib.parse.urlencode({"q": q, "setlang": mk, "cc": country.upper(), "mkt": mk})
+
+
+def parse_bing_images(page):
+    """-> (list of (imageUrl, pageUrl, title, width, height, thumbnailUrl), status)"""
+    if "b_captcha" in page or re.search(r"verify you are human|solve the challenge", visible(page[:200000]), re.I):
+        return [], "captcha"
+    out, seen = [], set()
+    for a in re.finditer(r'<a\b[^>]*class="iusc"[^>]*>', page):
+        tag = a.group(0)
+        m = re.search(r'\sm="([^"]+)"', tag)
+        try:
+            d = json.loads(html.unescape(m.group(1))) if m else {}
+        except ValueError:
+            continue
+        img, src = str(d.get("murl") or ""), str(d.get("purl") or "")
+        if not img.startswith(("http://", "https://")) or not src.startswith(("http://", "https://")) or img in seen:
+            continue
+        seen.add(img)
+        w = re.search(r"expw=(\d+)", tag)
+        h = re.search(r"exph=(\d+)", tag)
+        out.append((img, src, html.unescape(str(d.get("t") or "")).strip(), int(w.group(1)) if w else None,
+                    int(h.group(1)) if h else None, str(d.get("turl") or "") or None))
+    if not out:
+        return [], ("parse_error" if "iusc" in page or "imgpt" in page else "no_results")
+    return out, "ok"
+
+
+_G_IMG = re.compile(r'\[[01],"([^"]+)",\["(https://encrypted-tbn[^"]+)",\d+,\d+\],\["(https?://[^"]+)",(\d+),(\d+)\]')
+_G_SRC = re.compile(r'"2003":\[null,"[^"]*","(https?://(?:[^"\\]|\\.)+)","((?:[^"\\]|\\.)*)"')
+
+
+def _jstr(x):
+    try:
+        return json.loads(f'"{x}"')
+    except ValueError:
+        return x
+
+
+def parse_google_images(page):
+    """-> (list of (imageUrl, pageUrl, title, width, height, thumbnailUrl), status). Each record in the page's data holds
+    the thumbnail, the full-size image [url, height, width] and, under "2003", the source page and its title; the grid's
+    data-docid order is the order shown."""
+    note_google_session(page)
+    low = visible(page[:300000]).lower()
+    if "unusual traffic" in low or "our systems have detected" in low or "/sorry/index" in page[:5000]:
+        return [], "captcha"
+    recs = {}
+    for m in _G_IMG.finditer(page):
+        if m.group(1) in recs:
+            continue
+        src = _G_SRC.search(page, m.end(), m.end() + 4000)
+        if not src:
+            continue
+        recs[m.group(1)] = (_jstr(m.group(3)), _jstr(src.group(1)), _jstr(src.group(2)).strip(), int(m.group(5)),
+                            int(m.group(4)), _jstr(m.group(2)))
+    order = [d for d in dict.fromkeys(re.findall(r'data-docid="([^"]+)"', page)) if d in recs] or list(recs)
+    out, seen = [], set()
+    for d in order:
+        r = recs[d]
+        if r[0].startswith(("http://", "https://")) and r[1].startswith(("http://", "https://")) and r[0] not in seen:
+            seen.add(r[0])
+            out.append(r)
+    if not out:
+        return [], ("parse_error" if "data-docid" in page else "no_results")
+    return out, "ok"
+
+
+def run_engine(engine, q, lang, country, depth, tbs, deadline, kind="web"):
+    """-> (ranked list of (url, title, snippet), status, results dropped without a real URL). kind "images": one
+    page of (imageUrl, pageUrl, title, width, height, thumbnailUrl)."""
+    if kind == "images":
+        depth, tbs = 1, None
     gate = GATES[engine]
     if gate.paused():
         return [], "paused until " + datetime.fromtimestamp(gate.paused_until, timezone.utc).strftime("%H:%M UTC"), 0
@@ -1133,7 +1216,8 @@ def run_engine(engine, q, lang, country, depth, tbs, deadline):
         if left < 6:
             status = status if results else "timeout"
             break
-        raw, st, err = render(engine_url(engine, q, lang, country, page, tbs),
+        raw, st, err = render(image_url(engine, q, lang, country) if kind == "images"
+                              else engine_url(engine, q, lang, country, page, tbs),
                               {"Cookie": GOOGLE_CONSENT} if engine == "google" else None, min(40.0, left - 3))
         if err:
             gate.error()
@@ -1148,7 +1232,10 @@ def run_engine(engine, q, lang, country, depth, tbs, deadline):
             gate.blocked()
             status = "blocked"
             break
-        if engine == "google":
+        unres = 0
+        if kind == "images":
+            items, pst = (parse_google_images if engine == "google" else parse_bing_images)(raw)
+        elif engine == "google":
             items, pst, unres = parse_google(raw)
             dropped += unres
         else:
@@ -1165,7 +1252,7 @@ def run_engine(engine, q, lang, country, depth, tbs, deadline):
         # Follow the engine's own "next page" link: a page can hold few ordinary results (Bing's AI summary and ads
         # can push all but two off page 1) and still have more pages.
         has_next = ('title="Next page"' in raw) if engine == "bing" else ('id="pnnext"' in raw or len(items) + unres >= 8)
-        if not has_next:
+        if not has_next or kind == "images":
             break
     return results, status, dropped
 
@@ -1427,6 +1514,22 @@ def do_search(body, headers, warnings, agent="unknown"):
     engines = body.pop("engines", None)
     depth = max(1, min(3, int(body.pop("depth", 1) or 1)))
     meta = {"warnings": warnings, "cached": False}
+    srcs = [x if isinstance(x, str) else (x or {}).get("type") for x in (body.get("sources") or ["web"])]
+    want_images = "images" in srcs
+    want_web = "web" in srcs or not want_images
+    if "news" in srcs:
+        warnings.append("news search is not supported locally; " + ("web results returned" if want_web else "ignored"))
+    named = [str(e).lower().strip() for e in ([engines] if isinstance(engines, str) else (engines or []))
+             if isinstance(e, str)]
+    img_engines = []
+    if want_images:
+        on = [e for e in IMAGE_ENGINES if e in FREE_ENGINES]
+        img_engines = (on if "all" in named else [e for e in on if e in named] if named
+                       else (["bing"] if "bing" in on else on[:1]))
+        if any(e in PAID_ENGINES for e in named):
+            warnings.append("paid engines don't search images" + ("; used for web results only" if want_web else "; ignored"))
+        if not img_engines:
+            warnings.append("no image engine is available: image search uses bing or google, and neither is on or named")
     if provider in PAID_ENGINES:
         engines = [provider]
     if isinstance(engines, str):
@@ -1441,9 +1544,9 @@ def do_search(body, headers, warnings, agent="unknown"):
             warnings.append(f"unknown engine '{e}' ignored")
         elif e in SEARCH_ENGINES and e not in FREE_ENGINES:
             warnings.append(f"engine '{e}' is turned off on this server")
-    engines = [e for e in ALL_ENGINES if e in engines and (e in FREE_ENGINES or e in PAID_ENGINES)]
-    meta.update(provider="local", engines_requested=engines, depth=depth)
-    if not engines:
+    engines = [e for e in ALL_ENGINES if e in engines and (e in FREE_ENGINES or e in PAID_ENGINES)] if want_web else []
+    meta.update(provider="local", engines_requested=engines + [f"{e}-images" for e in img_engines], depth=depth)
+    if not engines and not img_engines:
         return 400, {"success": False, "failureReason": "other", "error": "no usable engines", "frontdoor": meta}, meta, 0
     q = str(body.get("query") or "").strip()
     if not q:
@@ -1458,17 +1561,17 @@ def do_search(body, headers, warnings, agent="unknown"):
     if tbs and not re.match(r"^qdr:[hdwmy]$", tbs):
         warnings.append(f"tbs '{tbs}' is not supported; ignored")
         tbs = None
-    srcs = [x if isinstance(x, str) else (x or {}).get("type") for x in (body.get("sources") or ["web"])]
-    for x in srcs:
-        if x in ("images", "news"):
-            warnings.append(f"{x} search is not supported locally; web results returned")
+    if img_engines and (depth > 1 or tbs):
+        warnings.append("depth and tbs apply to web results only; image search reads one results page per engine")
     inc = [d.lower().lstrip(".") for d in (body.get("includeDomains") or []) if isinstance(d, str)]
     exc = [d.lower().lstrip(".") for d in (body.get("excludeDomains") or []) if isinstance(d, str)]
     sq = q + (f" site:{inc[0]}" if len(inc) == 1 else "")
     so = body.get("scrapeOptions") if isinstance(body.get("scrapeOptions"), dict) else None
     want_scrape = bool(so and so.get("formats"))
     key = "search2:" + hashlib.sha256(json.dumps([engines, depth, sq, lang, country, tbs, limit, inc, exc,
-                                                  so if want_scrape else None], sort_keys=True, default=str).encode()).hexdigest()
+                                                  so if want_scrape else None]
+                                                 + (["images", img_engines, want_web] if want_images else []),
+                                                 sort_keys=True, default=str).encode()).hexdigest()
     if body.get("maxAge") != 0:
         hit = cache_get(key, SEARCH_TTL)
         if hit:
@@ -1481,15 +1584,20 @@ def do_search(body, headers, warnings, agent="unknown"):
     deadline = t0 + max(20.0, min(180.0, int(body.get("timeout") or 60000) / 1000))
     from concurrent.futures import ThreadPoolExecutor
     costs = {}
-    with ThreadPoolExecutor(len(engines)) as ex:
+    with ThreadPoolExecutor(len(engines) + len(img_engines)) as ex:
         futs = {e: (ex.submit(run_paid, e, q, country, depth, tbs, inc, exc, deadline, costs, agent) if e in PAID_ENGINES
                     else ex.submit(run_engine, e, sq, lang, country, depth, tbs, deadline)) for e in engines}
+        ifuts = {e: ex.submit(run_engine, e, sq, lang, country, 1, None, deadline, "images") for e in img_engines}
         per = {e: f.result() for e, f in futs.items()}
+        iper = {e: f.result() for e, f in ifuts.items()}
     meta["engines"] = {e: st for e, (_r, st, _d) in per.items()}
+    if iper:
+        meta["images"] = {"engines": {e: st for e, (_r, st, _d) in iper.items()},
+                          "counts": {e: len(r) for e, (r, _s, _d) in iper.items()}}
     if costs:
         meta["paid"] = costs
-    if "google" in per:
-        meta["google"] = {"session": GOOGLE_SESSION["state"], "unresolved": per["google"][2]}
+    if "google" in per or "google" in iper:
+        meta["google"] = {"session": GOOGLE_SESSION["state"], "unresolved": per["google"][2] if "google" in per else 0}
         if GOOGLE_SESSION["state"] == "lapsed":
             warnings.append("Google session has lapsed: Google results are slower and some may be missing")
         elif GOOGLE_SESSION["state"] == "none":
@@ -1523,9 +1631,34 @@ def do_search(body, headers, warnings, agent="unknown"):
         m["position"] = i
         m.pop("score"); m.pop("best"); m.pop("exrank")
     meta["counts"] = {e: len(r) for e, (r, _s, _d) in per.items()}
-    if not results:
+    imerged = {}
+    for e, (items, _st, _d) in iper.items():
+        for rank, (img, src, title, w, h, thumb) in enumerate(items, 1):
+            if not host_ok(src) or domain_of(img) in CRAWLER_ONLY_IMAGE_HOSTS:
+                continue
+            img = urllib.parse.quote(img, safe=":/?#[]@!$&'()*+,;=%~")  # e.g. a raw space in a file name
+            k = norm_url(img).split("?")[0]  # the same file, whatever resize parameters an engine adds
+            m = imerged.setdefault(k, {"title": title, "imageUrl": img, "imageWidth": w, "imageHeight": h, "url": src,
+                                       "score": 0.0, "engines": [], "best": 99})
+            m["score"] += ENGINE_WEIGHT[e] / (60 + rank)
+            m["engines"].append({"engine": e, "rank": rank})
+            if rank < m["best"]:
+                m.update(title=title or m["title"], url=src, best=rank, imageWidth=w or m["imageWidth"],
+                         imageHeight=h or m["imageHeight"])
+            if thumb and not m.get("thumbnailUrl"):
+                m["thumbnailUrl"] = thumb
+    images = sorted(imerged.values(), key=lambda m: -m["score"])[:limit]
+    for i, m in enumerate(images, 1):
+        m["position"] = i
+        m.pop("score"); m.pop("best")
+    if not results and not images:
         return 503, {"success": False, "failureReason": "search_providers_empty", "frontdoor": meta,
-                     "error": "no engine returned results; per-engine status is in frontdoor.engines"}, meta, 0
+                     "error": "no engine returned results; per-engine status is in frontdoor.engines"
+                              + (" and frontdoor.images.engines" if iper else "")}, meta, 0
+    if want_web and engines and not results:
+        warnings.append("no web results; per-engine status is in frontdoor.engines")
+    if want_images and not images:
+        warnings.append("no image results" + ("; per-engine status is in frontdoor.images.engines" if iper else ""))
     scraped_ok = 0
     if want_scrape:
         sdead = time.time() + max(10.0, int(body.get("timeout") or 60000) / 1000)
@@ -1549,8 +1682,15 @@ def do_search(body, headers, warnings, agent="unknown"):
         with ThreadPoolExecutor(5) as ex:
             scraped_ok = sum(1 for ok in ex.map(scrape_one, results) if ok)
         meta["scraped"] = scraped_ok
-    out = {"success": True, "data": {"web": results}, "frontdoor": meta}
-    if all(st == "ok" for st in meta["engines"].values()) and not (meta.get("google") or {}).get("unresolved"):
+    data = {}
+    if want_web:
+        data["web"] = results
+    if want_images:
+        data["images"] = images
+    out = {"success": True, "data": data, "frontdoor": meta}
+    if (all(st == "ok" for st in meta["engines"].values())
+            and all(st == "ok" for st in (meta.get("images") or {}).get("engines", {}).values())
+            and not (meta.get("google") or {}).get("unresolved")):
         cache_put(key, q, out)
     return 200, out, meta, scraped_ok
 
@@ -1907,7 +2047,10 @@ def rewrite_rpc(obj, kind):
                                     f"data) and engines ({free} by default"
                                     + (f"; paid: {', '.join(repr(e) for e in paid)}; paid results carry an 'excerpt' of "
                                        "page text" if paid else "")
-                                    + "; 'all' for campaigns). Image/news search and location are not supported."
+                                    + "; 'all' for campaigns). Image search: sources: ['images'] returns data.images "
+                                    "(imageUrl full size, imageWidth, imageHeight, url of the page showing it, title); "
+                                    "Bing by default, engines: ['google'] or ['bing', 'google'] for Google; up to 35 "
+                                    "(Bing) or 100 (Google) images, set limit. News search and location are not supported."
                                     + (" Google can be slower (up to about 30 s) while its session is being renewed."
                                        if "google" in free else "") + "\n\n" + (t.get("description") or ""))
     return obj
@@ -1967,7 +2110,9 @@ class Handler(BaseHTTPRequestHandler):
         record(label, "/v2/search (mcp)", ",".join(meta.get("engines_requested") or []), "ok" if ok else "failed",
                None if ok else j.get("failureReason"), time.time() - t0, meta.get("cached"), 1,
                (2.0 + scraped) if ok and not meta.get("cached") else 0.0)
-        payload = {"web": (j.get("data") or {}).get("web") or [], "frontdoor": j.get("frontdoor")}
+        d = j.get("data") or {}
+        payload = {**({"web": d.get("web") or []} if "web" in d or "images" not in d else {}),
+                   **({"images": d["images"]} if "images" in d else {}), "frontdoor": j.get("frontdoor")}
         if not ok:
             payload = {"error": j.get("error"), "failureReason": j.get("failureReason"), "frontdoor": j.get("frontdoor")}
         res = {"content": [{"type": "text", "text": json.dumps(payload, indent=1)}], "isError": not ok}
