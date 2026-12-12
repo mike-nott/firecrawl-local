@@ -184,6 +184,9 @@ if has_engine bing; then
   R=$(api "$BASE/v2/search" -d '{"query":"red squirrel","sources":["images"],"limit":20,"maxAge":0}')
   echo "$R" | jq -e '(.data.web == null) and (.data.images | length) >= 10 and all(.data.images[]; (.imageUrl | test("^https?://")) and (.url | test("^https?://")) and (.imageWidth | type) == "number" and (.imageHeight | type) == "number")' >/dev/null \
     && pass "image search (Bing): $(echo "$R" | jq '.data.images | length') images with full-size URL, size and page" || fail "image search (Bing)" "$(echo "$R" | jq -c '{f: .frontdoor.images, w: .frontdoor.warnings, e: .error}' | head -c 300)"
+  # a query Bing's UK image market answered with unrelated images (12 Dec 2026): most titles must match
+  R=$(api "$BASE/v2/search" -d '{"query":"Elden Ring Nightreign cover art","sources":["images"],"limit":5}')
+  echo "$R" | jq -e '[.data.images[]? | select(.title | test("elden|nightreign"; "i"))] | length >= 3' >/dev/null && pass "image search results match the query" || fail "image search results match the query" "$(echo "$R" | jq -c '[.data.images[]?.title]' | head -c 300)"
   R=$(api "$BASE/v2/search" -d '{"query":"red squirrel","sources":["web","images"],"limit":5,"engines":["bing"]}')
   echo "$R" | jq -e '(.data.web | length) >= 1 and (.data.images | length) >= 1' >/dev/null && pass "web and image search together" || fail "web and image search together" "$(echo "$R" | jq -c '{n: (.data | map_values(length)), w: .frontdoor.warnings}' | head -c 300)"
 fi

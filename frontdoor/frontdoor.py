@@ -1130,8 +1130,11 @@ def image_url(engine, q, lang, country):
     """One results page per search: both engines ignore paging and date filters for a fresh visitor (checked 12 Dec 2026)."""
     if engine == "google":
         return "https://www.google.com/search?" + urllib.parse.urlencode({"q": q, "udm": 2, "hl": lang, "gl": country.lower()})
-    mk = f"{lang}-{country.upper()}"
-    return "https://www.bing.com/images/search?" + urllib.parse.urlencode({"q": q, "setlang": mk, "cc": country.upper(), "mkt": mk})
+    # Bing's UK image market returns unrelated (sometimes adult) images for many queries from this server, while web
+    # search there is fine and the US image market is right (checked on 12 queries, 12 Dec 2026): English uses en-US.
+    cc = "US" if lang.split("-")[0] == "en" else country.upper()
+    mk = f"{lang.split('-')[0]}-{cc}"
+    return "https://www.bing.com/images/search?" + urllib.parse.urlencode({"q": q, "setlang": mk, "cc": cc, "mkt": mk})
 
 
 def parse_bing_images(page):
@@ -1570,7 +1573,7 @@ def do_search(body, headers, warnings, agent="unknown"):
     want_scrape = bool(so and so.get("formats"))
     key = "search2:" + hashlib.sha256(json.dumps([engines, depth, sq, lang, country, tbs, limit, inc, exc,
                                                   so if want_scrape else None]
-                                                 + (["images", img_engines, want_web] if want_images else []),
+                                                 + (["images-v2", img_engines, want_web] if want_images else []),  # v2: Bing US image market
                                                  sort_keys=True, default=str).encode()).hexdigest()
     if body.get("maxAge") != 0:
         hit = cache_get(key, SEARCH_TTL)

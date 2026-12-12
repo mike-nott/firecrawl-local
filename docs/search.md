@@ -45,7 +45,8 @@ curl -s https://<server>/v2/search -H "Authorization: Bearer $KEY" -H 'Content-T
 - `engines` and `position`, as for web results, and `thumbnailUrl`: the engine's small copy.
 
 **Engines:**
-- Bing by default: up to 35 images a search.
+- Bing by default: up to 35 images a search. English searches use Bing's US image market: its UK market returned
+  unrelated images for many queries from a home server. Other languages use their own market.
 - Google when named: `engines: ["google"]` or `["bing", "google"]`, up to 100 images. Google is left out by default
   because its slower pace and pauses are better kept for web search.
 - With both, images are merged by file (ignoring resize parameters), and those found by both rank higher.
