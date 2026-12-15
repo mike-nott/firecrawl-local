@@ -38,6 +38,8 @@ services:
       MAX_CONCURRENT_JOBS: "${FC_MAX_JOBS:-5}"
       BROWSER_POOL_SIZE: "${FC_BROWSER_POOL:-5}"
       LOGGING_LEVEL: info
+      # Go markdown converter: the default JavaScript one never finishes on huge tables and freezes the API.
+      USE_GO_MARKDOWN_PARSER: "true"
     ulimits:
       nofile: { soft: 65535, hard: 65535 }
     cpus: ${FC_API_CPUS:-4.0}

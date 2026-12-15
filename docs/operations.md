@@ -117,6 +117,9 @@ ssh -i ops_key fcl-ops@<server> ps
 **Good practice for the agent:**
 - Docker restarts containers that crash, but not ones that hang. So restart a service that stays `unhealthy` for
   about 10 minutes, at most once an hour, then alert a person.
+  - An `api` that is `unhealthy` with one process at 100% CPU is usually stuck on one page. The last `Scraping URL`
+    lines in `docker compose logs api` show which; report that URL, so the cause can be fixed rather than restarted
+    each time. (The JavaScript markdown converter caused this on huge tables until the Go converter was switched on.)
 - Check `/stats` (no key needed) for:
   - the Google session;
   - paid search spend against the caps: alert when `paid.<engine>.warn` turns true (once per engine per month),

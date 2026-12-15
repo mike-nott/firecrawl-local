@@ -51,6 +51,30 @@ echo "== JavaScript rendering"
 R=$(api "$BASE/v2/scrape" -d '{"url":"https://quotes.toscrape.com/js/","formats":["markdown"],"maxAge":0}')
 echo "$R" | jq -r '.data.markdown // ""' | sed '/<script/,/<\/script>/d' | grep -q "Albert Einstein" && pass "JS page rendered" || fail "JS page rendered" "$(echo "$R" | head -c 300)"
 
+echo "== markdown converter"
+# The JavaScript converter never finishes on huge tables and freezes the API; the Go one must be in use.
+# Runs Firecrawl's own parseMarkdown on a 20,000-row table, killed after 20 s if it falls back to JavaScript.
+R=$(docker compose exec -T -w /app api timeout 20 node - 2>&1 <<'JS'
+const { parseMarkdown } = require("./dist/src/lib/html-to-markdown");
+const rows = Array.from({ length: 20000 }, (_, i) => `<tr><td>r${i}</td><td><a href="/x${i}">x</a></td></tr>`).join("");
+const t = Date.now();
+parseMarkdown(`<table><tr><th>a</th><th>b</th></tr>${rows}</table>`).then((m) => {
+  console.log(`GOMD ${m.includes("r19999") ? "ok" : "bad"} ${Date.now() - t}`);
+  process.exit(0);
+});
+JS
+)
+if [ "$(docker compose exec -T api printenv USE_GO_MARKDOWN_PARSER 2>/dev/null)" != true ]; then
+  fail "Go markdown converter in use" "USE_GO_MARKDOWN_PARSER is not true in the api container"
+elif ! echo "$R" | grep -qE '^GOMD ok [0-9]+$' || [ "$(echo "$R" | sed -nE 's/^GOMD ok ([0-9]+)$/\1/p')" -ge 10000 ]; then
+  fail "Go markdown converter in use" "20,000-row table: $(echo "$R" | tail -3 | head -c 300)"
+elif docker logs --since "$(docker inspect -f '{{.State.StartedAt}}' "$(docker compose ps -q api)")" "$(docker compose ps -q api)" 2>&1 \
+    | grep -qE "Tried to use Go parser|Error converting HTML to Markdown with Go parser"; then
+  fail "Go markdown converter in use" "Go parser warnings in the api log"
+else
+  pass "Go markdown converter in use ($(echo "$R" | sed -nE 's/^GOMD ok ([0-9]+)$/\1/p') ms for 20,000 rows)"
+fi
+
 echo "== map"
 R=$(api "$BASE/v2/map" -d '{"url":"https://firecrawl.dev","limit":50}')
 N=$(echo "$R" | jq '.links | length' 2>/dev/null || echo 0)

@@ -13,6 +13,13 @@ which we worked from as a guide; the README's Credits section lists what we took
   - The stock `playwright-service` and `nuq-postgres` have no versioned images, so they are built from Firecrawl's
     source at the same tag.
   - The experimental FoundationDB services are left out.
+- **Markdown comes from Firecrawl's Go converter** (`USE_GO_MARKDOWN_PARSER=true`), which ships in the image but is off
+  by default.
+  - The default JavaScript converter's table handling slows down so badly on huge tables that it never finishes.
+    A 26 MB page with a 74,000-row table froze the API for 45 minutes, because the conversion runs in the process that
+    answers every request.
+  - The Go converter does that page in about 3 seconds, and gives the same words and links on ordinary pages.
+  - The smoke test checks that it is still in use after each update.
 - **Nothing in Firecrawl is patched.** Everything this project adds sits in front of the API (the front door) or
   behind it (the stealth browser, which implements Firecrawl's browser-service contract).
   - **Upgrading Firecrawl** means changing the pins and the tag.
