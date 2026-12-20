@@ -11,7 +11,8 @@ fcl-update.timer systemd unit.
 What it follows (nothing newer than these rules is ever applied):
   Firecrawl      official GitHub releases only, at least 7 days old, never one that changes the queue database
   MCP server     the newest vX.Y.Z image tag, at least 7 days old
-  camoufox       the newest PyPI release at least 7 days old, with the newest playwright it allows
+  camoufox       the newest PyPI release at least 7 days old, with the newest playwright that version allows;
+                 never the stubs for Camoucat (camoufox's new name), which is a manual move
   redis, rabbitmq, nginx, python   the current digest of the same tag (patch rebuilds)
   Camoufox's browser build   refreshed by rebuilding the stealth browser every 28 days
 Rollback works because the previous images stay on disk and the previous pins are kept.
@@ -138,6 +139,46 @@ def registry_digest(name):
         return r.headers.get("Docker-Content-Digest")
 
 
+def pick_camoufox(cam, pw, get=http_json, now=None):
+    """-> (camoufox version, playwright version, notes) to run, given the current pins.
+
+    camoufox: the newest release at least MIN_AGE old, except stubs for Camoucat (camoufox was renamed Camoucat on
+    13 Dec 2026; 0.5.11 only installs camoucat, so moving to it is a manual step). playwright: the newest release at
+    least MIN_AGE old that the chosen camoufox version allows, read from that version's own metadata; left alone when
+    that version names no limit."""
+    now = now or NOW
+    notes = []
+
+    def requires(v):
+        return get(f"https://pypi.org/pypi/camoufox/{v}/json")["info"].get("requires_dist") or []
+
+    cj = get("https://pypi.org/pypi/camoufox/json")
+    ok = sorted((v for v, files in cj["releases"].items() if files and re.match(r"^\d+\.\d+\.\d+$", v)
+                 and vtuple(v) > vtuple(cam) and now - parse_time(files[0]["upload_time_iso_8601"]) >= MIN_AGE),
+                key=vtuple, reverse=True)
+    best, best_req = cam, None
+    for v in ok:
+        req = requires(v)
+        if any(r.lower().startswith("camoucat") for r in req):
+            notes.append(f"camoufox {v} skipped: it is only a stub for Camoucat (camoufox's new name); moving the "
+                         "stealth browser to Camoucat is a manual step")
+            continue
+        best, best_req = v, req
+        break
+    if best_req is None:
+        best_req = requires(best)
+    bound = next((re.search(r"<\s*([\d.]+)", r).group(1) for r in best_req
+                  if re.match(r"playwright\b", r.lower()) and "<" in r), None)
+    if not bound:
+        notes.append(f"camoufox {best} names no playwright limit; playwright left at {pw}")
+        return best, pw, notes
+    pj = get("https://pypi.org/pypi/playwright/json")
+    okp = [v for v, files in pj["releases"].items() if files and re.match(r"^\d+\.\d+\.\d+$", v)
+           and now - parse_time(files[0]["upload_time_iso_8601"]) >= MIN_AGE and vtuple(v) < vtuple(bound)]
+    bestp = max(okp, key=vtuple) if okp else pw
+    return best, (bestp if vtuple(bestp) > vtuple(pw) else pw), notes
+
+
 def split_ref(ref):
     name, _, digest = ref.partition("@")
     return name, digest
@@ -227,27 +268,16 @@ def candidates(p, force_browser):
 
     # camoufox and playwright
     try:
-        cj = http_json("https://pypi.org/pypi/camoufox/json")
-        cam = p["PIN_CAMOUFOX_VERSION"]
-        ok = [v for v, files in cj["releases"].items() if files and re.match(r"^\d+\.\d+\.\d+$", v)
-              and NOW - parse_time(files[0]["upload_time_iso_8601"]) >= MIN_AGE]
-        best = max(ok, key=vtuple) if ok else cam
-        if vtuple(best) > vtuple(cam):
+        cam, pw = p["PIN_CAMOUFOX_VERSION"], p["PIN_PLAYWRIGHT_VERSION"]
+        best, bestp, cnotes = pick_camoufox(cam, pw)
+        notes += cnotes
+        if best != cam:
             new["PIN_CAMOUFOX_VERSION"] = best
             change("camoufox", cam, best)
             build.add("stealth-browser")
-            cj = http_json(f"https://pypi.org/pypi/camoufox/{best}/json")
-        bound = next((re.search(r"<\s*([\d.]+)", r).group(1) for r in cj["info"].get("requires_dist") or []
-                      if r.lower().startswith("playwright") and "<" in r), None)
-        pj = http_json("https://pypi.org/pypi/playwright/json")
-        pw = p["PIN_PLAYWRIGHT_VERSION"]
-        okp = [v for v, files in pj["releases"].items() if files and re.match(r"^\d+\.\d+\.\d+$", v)
-               and NOW - parse_time(files[0]["upload_time_iso_8601"]) >= MIN_AGE
-               and (not bound or vtuple(v) < vtuple(bound))]
-        bestp = max(okp, key=vtuple) if okp else pw
-        if vtuple(bestp) > vtuple(pw):
+        if bestp != pw:
             new["PIN_PLAYWRIGHT_VERSION"] = bestp
-            change("playwright", pw, bestp, f"camoufox allows < {bound}" if bound else "")
+            change("playwright", pw, bestp, f"allowed by camoufox {best}")
             build.add("stealth-browser")
     except Exception as e:  # noqa: BLE001
         notes.append(f"camoufox/playwright check failed: {e}")

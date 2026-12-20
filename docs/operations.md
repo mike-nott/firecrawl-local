@@ -33,7 +33,7 @@ current, carefully.
 |---|---|
 | Firecrawl (API image, queue database, stock browser) | Official GitHub releases only, at least 7 days old. Firecrawl's continuous builds are never used. A release that changes the queue database is skipped, because that can't be rolled back. |
 | Firecrawl's MCP server | The newest `vX.Y.Z` image, at least 7 days old |
-| camoufox, playwright | The newest camoufox release at least 7 days old, with the newest playwright it allows |
+| camoufox, playwright | The newest camoufox release at least 7 days old, with the newest playwright that version allows. Camoufox was renamed Camoucat in December 2026; camoufox 0.5.11 and later are only stubs that install Camoucat, so they are skipped (with a note) and the stealth browser stays on 0.5.9 until it is moved to Camoucat by hand. |
 | Redis, RabbitMQ, nginx, Python base | The current build of the same tag (patch and security rebuilds) |
 | Camoufox's browser build | Refreshed by rebuilding the stealth browser every 28 days |
 
