@@ -22,7 +22,8 @@ from playwright.async_api import Error as PWError, TimeoutError as PWTimeout
 
 PORT = int(os.environ.get("PORT", "3000"))
 MAX_PAGES = int(os.environ.get("MAX_CONCURRENT_PAGES", "5"))
-RECYCLE_AFTER = int(os.environ.get("RECYCLE_AFTER_CONTEXTS", "300"))
+RECYCLE_AFTER = int(os.environ.get("RECYCLE_AFTER_CONTEXTS", "100"))
+DRAIN_MAX_S = 300  # a retired browser is closed after this long even if a page is still open
 FALLBACK_URL = os.environ.get("FALLBACK_URL", "http://playwright-service:3000/scrape")
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
 DNS_TTL = 30.0
@@ -85,48 +86,84 @@ async def assert_safe(url: str):
         raise Blocked(why)
 
 
+class Slot:
+    """One running Camoufox: the pages it has served and those open now."""
+
+    def __init__(self, cm, browser):
+        self.cm, self.browser = cm, browser
+        self.uses = self.active = 0
+        self.idle = asyncio.Event()
+        self.idle.set()
+
+
 class BrowserPool:
+    """Camoufox keeps about 30 MB for every page it has served, so it is replaced every RECYCLE_AFTER pages. New pages
+    go to the new browser at once; the old one closes when its last page finishes. (Waiting for a moment with no page
+    open instead never recycles it under steady load, and it grows until the kernel kills it.)"""
+
     def __init__(self):
         self.lock = asyncio.Lock()
-        self.cm = None
-        self.browser = None
-        self.uses = 0
-        self.active = 0
+        self.current = None
+        self.slots = {}  # browser -> Slot, including browsers still finishing their pages
+        self.tasks = set()
+
+    @property
+    def uses(self):
+        return self.current.uses if self.current else 0
 
     async def _launch(self):
-        await self._close()
-        self.cm = AsyncCamoufox(headless="virtual", os="windows", geoip=True, locale=FC_LANG, humanize=True, block_webrtc=True)
-        self.browser = await self.cm.__aenter__()
-        self.uses = 0
-        log(event="browser_launched")
+        cm = AsyncCamoufox(headless="virtual", os="windows", geoip=True, locale=FC_LANG, humanize=True, block_webrtc=True)
+        browser = await cm.__aenter__()
+        self.current = self.slots[browser] = Slot(cm, browser)
+        log(event="browser_launched", running=len(self.slots))
 
-    async def _close(self):
-        cm, self.cm, self.browser = self.cm, None, None
-        if cm:
-            try:
-                await asyncio.wait_for(cm.__aexit__(None, None, None), 20)
-            except Exception as e:  # noqa: BLE001
-                log(event="browser_close_error", error=str(e)[:200])
+    def _retire(self, reason):
+        slot, self.current = self.current, None
+        if slot:
+            task = asyncio.create_task(self._drain(slot, reason))
+            self.tasks.add(task)
+            task.add_done_callback(self.tasks.discard)
+
+    async def _drain(self, slot, reason):
+        try:
+            await asyncio.wait_for(slot.idle.wait(), DRAIN_MAX_S)
+        except asyncio.TimeoutError:
+            reason += ", pages still open"
+        try:
+            await asyncio.wait_for(slot.cm.__aexit__(None, None, None), 20)
+        except Exception as e:  # noqa: BLE001
+            log(event="browser_close_error", error=str(e)[:200])
+        self.slots.pop(slot.browser, None)
+        log(event="browser_closed", reason=reason, pages=slot.uses, running=len(self.slots))
 
     async def acquire(self):
         async with self.lock:
-            healthy = self.browser is not None and self.browser.is_connected()
-            if not healthy or (self.uses >= RECYCLE_AFTER and self.active == 0):
+            if self.current and not self.current.browser.is_connected():
+                self._retire("disconnected")
+            elif self.current and self.current.uses >= RECYCLE_AFTER:
+                self._retire("recycled")
+            if self.current is None:
                 try:
                     await self._launch()
                 except Exception as e:  # noqa: BLE001
                     raise BrowserBroken(f"launch failed: {e}") from e
-            self.uses += 1
-            self.active += 1
-            return self.browser
+            slot = self.current
+            slot.uses += 1
+            slot.active += 1
+            slot.idle.clear()
+            return slot.browser
 
-    def release(self):
-        self.active -= 1
+    def release(self, browser):
+        slot = self.slots.get(browser)
+        if slot:
+            slot.active -= 1
+            if slot.active == 0:
+                slot.idle.set()
 
-    async def mark_broken(self):
+    async def mark_broken(self, browser):
         async with self.lock:
-            if self.active <= 1:
-                await self._close()
+            if self.current and self.current.browser is browser:
+                self._retire("broken")
 
 
 pool = BrowserPool()
@@ -266,7 +303,7 @@ class ChromiumPool:
             self.last = time.monotonic()
             return self.browser
 
-    def release(self):
+    def release(self, _browser):
         self.active -= 1
         self.last = time.monotonic()
 
@@ -279,7 +316,7 @@ class ChromiumPool:
                 except Exception:  # noqa: BLE001
                     pass
 
-    async def mark_broken(self):
+    async def mark_broken(self, _browser):
         async with self.lock:
             if self.active <= 1:
                 await self._close()
@@ -728,7 +765,7 @@ async def scrape(body: dict) -> tuple[int, dict]:
             log(**info, status=status, chars=len(content), secs=round(time.monotonic() - t0, 1))
             return 200, out
         except BrowserBroken as e:
-            e.chromium = owner is chromium
+            e.chromium, e.browser = owner is chromium, browser
             raise
         finally:
             for closer in (page, ctx):
@@ -737,7 +774,7 @@ async def scrape(body: dict) -> tuple[int, dict]:
                         await closer.close()
                     except Exception:  # noqa: BLE001
                         pass
-            owner.release()
+            owner.release(browser)
 
 
 async def fallback(body: dict) -> tuple[int, dict]:
@@ -760,7 +797,7 @@ async def handle_scrape(request: web.Request):
         is_chromium = getattr(e, "chromium", False)
         log(event="chromium_broken_fallback" if is_chromium else "camoufox_broken_fallback",
             domain=urlparse(str(body.get("url"))).hostname, error=str(e)[:200])
-        await (chromium.mark_broken() if is_chromium else pool.mark_broken())
+        await (chromium if is_chromium else pool).mark_broken(getattr(e, "browser", None))
         try:
             status, out = await fallback(body)
         except Exception as fe:  # noqa: BLE001
@@ -782,7 +819,7 @@ async def handle_health(_request: web.Request):
                 await page.close()
                 await ctx.close()
             finally:
-                pool.release()
+                pool.release(browser)
         return web.json_response({"status": "healthy", "maxConcurrentPages": MAX_PAGES, "contextsSinceLaunch": pool.uses})
     except Exception as e:  # noqa: BLE001
         return web.json_response({"status": "unhealthy", "error": str(e)[:200]}, status=503)

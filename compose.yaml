@@ -89,7 +89,7 @@ services:
     environment:
       PORT: "3000"
       MAX_CONCURRENT_PAGES: "${FC_BROWSER_PAGES:-5}"
-      RECYCLE_AFTER_CONTEXTS: "300"
+      RECYCLE_AFTER_CONTEXTS: "${FC_BROWSER_RECYCLE:-100}"
       FALLBACK_URL: http://playwright-service:3000/scrape
       FC_LANG: ${FC_LANG:-en-GB}
       FC_TZ: ${FC_TZ:-Europe/London}

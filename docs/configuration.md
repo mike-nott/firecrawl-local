@@ -62,6 +62,7 @@ The defaults suit an 8 vCPU / 24 GB VM. For 4 vCPU / 12 GB, use the values in th
 | `FC_BROWSER_POOL` | `5` | `3` | Browser sessions the API keeps |
 | `FC_BROWSER_CPUS`, `FC_BROWSER_MEM` | `4.0`, `10G` | `2.0`, `5G` | The stealth browser |
 | `FC_BROWSER_PAGES` | `5` | `3` | Pages the stealth browser renders at once |
+| `FC_BROWSER_RECYCLE` | `100` | `100` | Pages before the stealth browser is replaced by a fresh one (it keeps about 30 MB per page served) |
 | `FC_PLAYWRIGHT_CPUS`, `FC_PLAYWRIGHT_MEM` | `1.0`, `2G` | `1.0`, `2G` | The stock fallback browser |
 
 The front door, MCP server and gateway use 1 CPU and 1 GB or less each.
